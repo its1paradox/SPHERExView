@@ -1,0 +1,56 @@
+[
+  {
+    "detector": 1,
+    "obs_id": "2025W36_1A_0095_1",
+    "fractional_differences": {
+      "usable_flux": 9.512987828625088e-06,
+      "usable_variance": 1.4080050780213957e-06,
+      "wavelength": 3.378946839669943e-08
+    }
+  },
+  {
+    "detector": 2,
+    "obs_id": "2025W37_1A_0068_1",
+    "fractional_differences": {
+      "usable_flux": 6.766580891597392e-06,
+      "usable_variance": 3.144338496232368e-07,
+      "wavelength": 5.032229690557442e-08
+    }
+  },
+  {
+    "detector": 3,
+    "obs_id": "2025W37_2A_0051_1",
+    "fractional_differences": {
+      "usable_flux": 3.0056058057607138e-05,
+      "usable_variance": 4.392543711871774e-05,
+      "wavelength": 4.3904075900602455e-08
+    }
+  },
+  {
+    "detector": 4,
+    "obs_id": "2025W36_1A_0233_2",
+    "fractional_differences": {
+      "usable_flux": 0.00015437512892737203,
+      "usable_variance": 0.00035503034689593905,
+      "wavelength": 3.737252404435263e-08
+    }
+  },
+  {
+    "detector": 5,
+    "obs_id": "2025W37_1A_0068_1",
+    "fractional_differences": {
+      "usable_flux": 0.00010218394847310979,
+      "usable_variance": 0.00013948909238044584,
+      "wavelength": 8.327111613492522e-09
+    }
+  },
+  {
+    "detector": 6,
+    "obs_id": "2025W37_2A_0051_1",
+    "fractional_differences": {
+      "usable_flux": 3.3152539998718406e-05,
+      "usable_variance": 5.010737048722254e-05,
+      "wavelength": 2.533862016569934e-08
+    }
+  }
+]

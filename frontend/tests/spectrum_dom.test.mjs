@@ -5,11 +5,11 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
-test('spectrum release filters plot/table/exports and keeps high quality bits', async () => {
+for (const existingJob of [true, false]) test(`spectrum release filters and quality bits survive ${existingJob ? 'restoring a job' : 'submitting a visit'}`, async () => {
   const bundle = await build({ entryPoints: ['src/spectrum.jsx'], bundle: true, format: 'iife',
     jsx: 'automatic', write: false, loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' } });
   const dom = new JSDOM('<!doctype html><div id="root"></div>', {
-    url: 'http://localhost/spectrum.html#ra=10&dec=-5&job=synthetic-job&release=qr3',
+    url: `http://localhost/spectrum.html#ra=10&dec=-5&release=qr3&${existingJob ? 'job=synthetic-job' : 'start_mjd=60919&end_mjd=60939'}`,
     runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, errors = [], requests = [];
@@ -27,6 +27,12 @@ test('spectrum release filters plot/table/exports and keeps high quality bits', 
   ];
   w.fetch = async url => {
     requests.push(url);
+    if (url.includes('/submit?')) {
+      const query = new URL(url, w.location.origin).searchParams;
+      assert.equal(query.get('start_mjd'), '60919');
+      assert.equal(query.get('end_mjd'), '60939');
+      return Response.json({ job_id: 'synthetic-job' });
+    }
     return { ok: true, json: async () => url.includes('/status/') ? { phase: 'COMPLETED' } : {
       columns: Object.keys(rows[0]), units: { flux: 'uJy' }, count: 4, rows,
     } };
@@ -56,7 +62,8 @@ test('spectrum release filters plot/table/exports and keeps high quality bits', 
     assert.ok(w.document.querySelector('tbody').textContent.includes('-2'));
     assert.ok(w.document.querySelector('a[href$="fmt=json&release=qr2"]'));
     assert.ok(w.document.querySelector('a[href$="fmt=votable"]'));
-    assert.equal(requests.length, 2, 'Filtering existing results must not submit another job');
+    if (!existingJob) assert.match(w.location.hash, /start_mjd=60919&end_mjd=60939/);
+    assert.equal(requests.length, existingJob ? 2 : 3, 'Filtering existing results must not submit another job');
     assert.deepEqual(errors, []);
   } finally { w.close(); }
 });

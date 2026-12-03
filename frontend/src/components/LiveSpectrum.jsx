@@ -4,6 +4,31 @@ import { DETECTOR_COLORS, frequencyTHz, spectrumAt, spectrumCsv, spectrumGuides,
 const number = (x, digits = 4) => Number.isFinite(x) ? Number(x.toPrecision(digits)).toLocaleString('en-US', { maximumFractionDigits: 5 }) : '—';
 const save = (blob, name) => { const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
 
+// Only offer selections that contain a measured point at this grid position.
+function SpectrumRecovery({ epoch, index, sky, recipe, setDisplay }) {
+  const options = [];
+  for (const localSky of [true, false]) {
+    const complete = spectrumDiagnostics(epoch, index, localSky, true);
+    const usable = spectrumDiagnostics(epoch, index, localSky, false);
+    if (complete.usable) options.push({ localSky, completeOnly: true, count: complete.usable, partial: 0 });
+    if (usable.partial) options.push({ localSky, completeOnly: false, count: usable.usable, partial: usable.partial });
+  }
+  const psfTarget = new URLSearchParams({ ra: sky.ra, dec: sky.dec, release: recipe.release || 'all' });
+  const visit = Number.isFinite(epoch.mjd_start) && Number.isFinite(epoch.mjd_end) && epoch.mjd_end > epoch.mjd_start;
+  if (visit) {
+    psfTarget.set('start_mjd', epoch.mjd_start);
+    psfTarget.set('end_mjd', epoch.mjd_end);
+  }
+  return <div className="spectrum-recovery">
+    {options.length > 0 && <p>Available aperture measurements at this position</p>}
+    {options.map(({ localSky, completeOnly, count, partial }) => <button key={`${localSky}-${completeOnly}`}
+      onClick={() => setDisplay(d => ({ ...d, spectrumLocalSky: localSky, spectrumComplete: completeOnly }))}>
+      Show {count} {count === 1 ? 'exposure' : 'exposures'} · {completeOnly ? 'complete apertures' : `${partial} partial`} · {localSky ? 'local sky subtracted' : 'local sky included'}
+    </button>)}
+    <p>For a separate source-flux estimate, <a href={`spectrum.html#${psfTarget}`} target="_blank" rel="noopener noreferrer">start an IRSA PSF fit at this position ↗</a>. It requests {visit ? 'the current epoch’s time range' : 'all visits'}.</p>
+  </div>;
+}
+
 export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, preview, display, setDisplay, failures = 0, previewSubset = false, onClearPin, onFieldCenter }) {
   const spectrumRelease = epoch?.spectrum_release_summary?.data_release || epoch?.data_release;
   const svg = useRef(null), [active, setActive] = useState(null);
@@ -61,7 +86,7 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
     <div className="spectrum-heading"><div><span className="workspace-eyebrow">02 / Spectral analysis</span><h2>Aperture spectrum <span>{preview ? 'HOVER' : pinned ? 'PINNED' : 'LIVE'}</span></h2><p>{sky ? `${sky.ra.toFixed(6)}°, ${sky.dec.toFixed(6)}° ICRS · grid center · ${number(centerOffset, 3)}″ from field center · ` : ''}{points.length} exposure samples · {spectrumRelease?.toUpperCase() || 'current epoch'}{previewSubset ? ' · preview subset' : ''}</p></div>
       <div className="spectrum-actions">{onFieldCenter && <button onClick={onFieldCenter}>Use field center</button>}<label>Aperture pixels<select aria-label="Aperture pixels" value={completeOnly ? "complete" : "usable"} onChange={e => { const complete = e.target.value === "complete"; setDisplay(d => ({ ...d, spectrumComplete: complete })); }}><option value="usable">Usable pixels (include partial)</option><option value="complete">Complete apertures only</option></select></label><label>Spectrum background<select aria-label="Spectrum background" value={subtractSky ? "annulus" : "supplied"} onChange={e => setSubtractSky(e.target.value === "annulus")}><option value="supplied">{recipe?.background === "zodi" ? "ZODI model only" : "No subtraction"}</option><option value="annulus">Also subtract local annulus</option></select></label>{pinned && <button onClick={onClearPin}>Clear spectrum pin</button>}<button aria-pressed={frequency} onClick={() => setFrequency(v => !v)}>{frequency ? 'Wavelength axis' : 'Frequency axis'}</button><button disabled={!points.length} onClick={() => save(new Blob([spectrumCsv(points, sky, recipe, epoch, subtractSky, completeOnly)], { type: 'text/csv' }), 'spherex-aperture-spectrum.csv')}>Save spectrum CSV</button><button disabled={!points.length} onClick={downloadPng}>Save spectrum PNG</button></div>
     </div>
-    {!subtractSky && <div className="spectrum-availability" role="status"><strong>Local sky is included in these aperture sums.</strong> Residual background can dominate the flux and mimic spectral features. Select “Also subtract local annulus” for a local-background-subtracted source estimate.</div>}
+    {!subtractSky && <div className="spectrum-availability" role="status"><strong>Local sky is included in these aperture sums.</strong> Residual background can dominate the flux and mimic spectral features.</div>}
     <div className="spectrum-options">
       <label className="compare-check"><input type="checkbox" checked={display.spectrumLines} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, spectrumLines: checked })); }} />Median guide (display only)</label>
       <label className="compare-check"><input type="checkbox" checked={display.showAperture} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, showAperture: checked })); }} />Show measurement aperture</label>
@@ -72,7 +97,7 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
       {availability.aperture > 0 && <span>{availability.aperture} omitted: {completeOnly ? 'the aperture is incomplete' : 'no usable aperture measurement'}. </span>}
       {availability.sky > 0 && <span>{availability.sky} lack enough clean sky for local-annulus subtraction. </span>}
       {availability.other > 0 && <span>{availability.other} lack a valid flux, uncertainty or wavelength. </span>}
-      {completeOnly && availability.aperture > 0 && <span>Choose “Usable pixels” to inspect partial measurements without filling masked pixels.</span>}
+      {sky && availability.usable === 0 && <SpectrumRecovery {...{ epoch, index, sky, recipe, setDisplay }} />}
     </div>}
     <div className="spectrum-plot">
       <svg ref={svg} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Aperture flux density F nu in microjanskys versus ${frequency ? 'frequency in terahertz' : 'wavelength in micrometers'}, ${points.length} exposure samples`} style={{ fontFamily: 'system-ui, sans-serif', background: '#101b27' }} onPointerLeave={() => setActive(null)}>
@@ -90,7 +115,7 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
         <text x={(left + right) / 2} y={H - 8} textAnchor="middle" fill="#e0e9f2" fontSize="13">{frequency ? 'Frequency (THz)' : 'Wavelength (µm)'}</text>
         <text transform={`translate(18 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" fill="#e0e9f2" fontSize="13">Aperture flux density Fν (µJy)</text>
       </svg>
-      {!points.length && <div className="spectrum-empty">{recipe?.include_spectra === false ? 'Images-only result. Enable Precompute aperture spectra and rebuild to explore measurements.' : sky ? epoch?.spectra?.length ? 'No measurements for this selection. Try usable pixels or another background choice; missing pixels and unavailable sky estimates are never filled.' : 'No precomputed aperture samples in this result. Rebuild coadds; inspect input provenance if calibration is unavailable.' : 'Hover any detector or the RGB tile to explore. Click to pin a spectrum.'}</div>}
+      {!points.length && <div className="spectrum-empty">{recipe?.include_spectra === false ? 'Images-only result. Enable Precompute aperture spectra and rebuild to explore measurements.' : sky ? epoch?.spectra?.length ? 'No aperture measurements meet the selected pixel and background requirements at this position.' : 'No precomputed aperture samples in this result. Rebuild coadds; inspect input provenance if calibration is unavailable.' : 'Hover any detector or the RGB tile to explore. Click to pin a spectrum.'}</div>}
     </div>
     <div className="spectrum-summary"><div className="spectrum-detectors">{DETECTOR_COLORS.map((c, i) => <span key={i} style={{ color: c }}>● D{i + 1}: {points.filter(p => p.detector === i + 1).length}</span>)}</div><strong>{peak ? `${availability.partial ? "Largest plotted Fν (partial apertures included)" : "Largest plotted Fν"}: ${number(peak.flux)} ± ${number(peak.error)} µJy at ${number(peak.wavelength)} µm (${number(frequencyTHz(peak.wavelength))} THz)` : 'No measured samples'}</strong></div>
     {selected && <p className="spectral-point">{selected.release?.toUpperCase()} · D{selected.detector} · {number(selected.wavelength)} µm · {number(selected.flux)} ± {number(selected.error)} µJy · CBAND {number(selected.bandwidth)} µm · MJD {selected.mjd.toFixed(5)} UTC · {number(selected.aperture_coverage * 100)}% usable aperture area{selected.partial ? " · partial flux" : ""}</p>}

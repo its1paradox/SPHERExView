@@ -1,5 +1,5 @@
 import { localWindow } from './localWindow.mjs';
-// DOM integration uses explicitly synthetic data; it does not claim visual QA.
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -18,9 +18,33 @@ const fixture = {
       maps: epoch === 1 && d === 6 ? undefined : Object.fromEntries(['intensity','variance','coverage','hits','wavelength','lambda_min','lambda_max','bandwidth','mjd','mjd_min','mjd_max'].map(key => [key, encode(Array.from({length:16}, (_, i) => key === 'intensity' ? i + d : key === 'variance' ? 4 : key.startsWith('mjd') ? 61000 + epoch : key === 'bandwidth' ? .03 : 1))])) })) }))
 };
 
-for (const scenario of ['match', 'different recipe', 'missing result']) test(`saved comparison: ${scenario}`, async () => {
+// The detector tiles are a UI fixture. The single spectrum cell contains the
+// native measurements at the requested ICRS coordinate for the entire visit.
+async function useRwAurVisit(saved) {
+  const csv = await readFile(new URL('../../docs/validation/rw-aur-2026-12-03/apertures.csv', import.meta.url), 'utf8');
+  const [header, ...lines] = csv.trim().split(/\r?\n/);
+  const fields = header.split(',');
+  saved.width = saved.height = 1;
+  Object.assign(saved.wcs, { height: 1, crpix1: 1, crpix2: 1, crval1: saved.recipe.ra, crval2: saved.recipe.dec });
+  const epoch = saved.epochs[0];
+  saved.epochs = [epoch];
+  epoch.data_release = 'dr1';
+  epoch.mjd_start = 60919; epoch.mjd_end = 60939;
+  for (const tile of epoch.tiles) {
+    for (const key of Object.keys(tile.maps)) tile.maps[key] = encode([1]);
+  }
+  epoch.spectra = lines.map(line => {
+    const row = Object.fromEntries(line.split(',').map((value, i) => [fields[i], value]));
+    const { obs_id, detector, mjd, archive_image, ...measurements } = row;
+    const maps = Object.fromEntries(Object.entries(measurements).map(([key, value]) => [key, encode([value === '' ? NaN : Number(value)])]));
+    return { detector: Number(detector), mjd: Number(mjd), obs_id, maps, data_release: 'dr1' };
+  });
+}
+
+for (const scenario of ['match', 'RW Aur', 'different recipe', 'missing result']) test(`saved comparison: ${scenario}`, async () => {
   const bundle = await build({ entryPoints: ['src/compare.jsx'], bundle: true, format: 'iife', jsx: 'automatic', write: false, loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' } });
-  const hash = `#ra=10&dec=-5&epoch=1&pinra=10&pindec=-5&result=${'a'.repeat(32)}`;
+  const position = scenario === 'RW Aur' ? 'ra=76.9560675&dec=30.4013261&size=400&epoch=0&pinra=76.9560675&pindec=30.4013261' : 'ra=10&dec=-5&epoch=1&pinra=10&pindec=-5';
+  const hash = `#${position}&result=${'a'.repeat(32)}`;
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `http://localhost/compare.html${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, requests = [];
   localWindow(w);
@@ -30,11 +54,36 @@ for (const scenario of ['match', 'different recipe', 'missing result']) test(`sa
     const saved = structuredClone(fixture);
     saved.recipe = recipeFromForm(readState(hash).form);
     if (scenario === 'different recipe') saved.recipe.ra = 30;
+    if (scenario === 'RW Aur') await useRwAurVisit(saved);
     return Response.json(scenario === 'missing result' ? {detail:'Result no longer exists'} : saved, {status:scenario === 'missing result'?404:200});
   };
   try {
     vm.runInContext(bundle.outputFiles[0].text, dom.getInternalVMContext());
-    if (scenario === 'match') {
+    if (scenario === 'RW Aur') {
+      await settle(() => w.document.querySelector('.spectrum-recovery'));
+      const recovery = w.document.querySelector('.spectrum-recovery');
+      const buttons = [...recovery.querySelectorAll('button')];
+      assert.deepEqual(buttons.map(b => b.textContent), [
+        'Show 11 exposures · complete apertures · local sky included',
+        'Show 108 exposures · 97 partial · local sky included',
+      ]);
+      assert.match(w.document.querySelector('.spectrum-availability').textContent, /0 of 119 exposures shown/);
+      const psf = new URL(recovery.querySelector('a').href);
+      assert.equal(psf.pathname, '/spectrum.html');
+      const target = new URLSearchParams(psf.hash.slice(1));
+      assert.ok(Math.abs(Number(target.get('ra')) - 76.9560675) < 1e-8);
+      assert.ok(Math.abs(Number(target.get('dec')) - 30.4013261) < 1e-8);
+      assert.equal(target.get('start_mjd'), '60919');
+      assert.equal(target.get('end_mjd'), '60939');
+      buttons[1].click();
+      await settle(() => w.document.querySelector('.spectrum-heading').textContent.includes('108 exposure samples'));
+      assert.match(w.document.querySelector('.live-spectrum').textContent, /97 partial apertures/);
+      assert.equal(w.document.querySelector('[aria-label="Aperture pixels"]').value, 'usable');
+      assert.equal(w.document.querySelector('[aria-label="Spectrum background"]').value, 'supplied');
+      assert.equal(w.document.querySelector('.spectrum-plot').querySelectorAll('circle').length, 108);
+      assert.ok(![...w.document.querySelectorAll('button')].find(b => b.textContent === 'Save spectrum CSV').disabled);
+      await settle(() => w.location.hash.includes('specsky=0') && w.location.hash.includes('speccomplete=0'));
+    } else if (scenario === 'match') {
       await settle(() => w.document.querySelector('.compare-status')?.textContent.includes('saved result'));
       assert.equal(w.document.querySelectorAll('.detector-grid canvas').length, 7);
       assert.match(w.document.querySelector('.epoch-slider').textContent, /2 \/ 2/);

@@ -34,13 +34,17 @@ function parseHashParams() {
     ra: num('ra'),
     dec: num('dec'),
     bkg: num('bkg') || 15,
+    hasWindow: params.has('start_mjd') || params.has('end_mjd'),
+    start: num('start_mjd'),
+    end: num('end_mjd'),
     job: params.get('job') || null,
     release: releaseValue(params.get('release')),
   };
 }
 
-function writeHash({ ra, dec, bkg, job, release = 'all' }) {
+function writeHash({ ra, dec, bkg, job, release = 'all', hasWindow, start, end }) {
   const parts = [`ra=${ra}`, `dec=${dec}`, `bkg=${bkg}`, `release=${release}`];
+  if (hasWindow) parts.push(`start_mjd=${start}`, `end_mjd=${end}`);
   if (job) parts.push(`job=${job}`);
   window.history.replaceState(null, '', '#' + parts.join('&'));
 }
@@ -81,10 +85,11 @@ export default function SpectrumPage() {
   const [plotW, setPlotW] = useState(900);
 
   const badTarget = params.ra === null || params.dec === null;
+  const badWindow = params.hasWindow && !(params.start !== null && params.end !== null && params.start < params.end);
 
   // ---- job lifecycle -------------------------------------------------
   useEffect(() => {
-    if (badTarget) return undefined;
+    if (badTarget || badWindow) return undefined;
     let stop = false;
     let timer = null;
     const t0 = Date.now();
@@ -132,6 +137,10 @@ export default function SpectrumPage() {
             dec: params.dec,
             bkg_region: Math.round(params.bkg),
           });
+          if (params.hasWindow) {
+            query.set('start_mjd', params.start);
+            query.set('end_mjd', params.end);
+          }
           const res = await fetchApi(`/api/spectra/submit?${query}`, { method: 'POST' });
           const body = await res.json();
           if (!res.ok) throw new Error(body.detail || res.statusText);
@@ -456,7 +465,7 @@ export default function SpectrumPage() {
   };
 
   // ---- render -----------------------------------------------------------
-  const running = !badTarget && !error && phase !== 'COMPLETED';
+  const running = !badTarget && !badWindow && !error && phase !== 'COMPLETED';
   const nFlagged = points.filter((p) => hasQualityFlags(p.flags)).length;
 
   return (
@@ -465,16 +474,18 @@ export default function SpectrumPage() {
         <h1>SPHERExView {'\u2014'} Spectrum</h1>
         <p className="subtitle">
           IRSA SPHEREx forced-photometry spectrum
-          {params.ra !== null && (
+          {!badTarget && (
             <>
               {' at \u03b1 '}
               {params.ra.toFixed(6)}{'\u00b0, \u03b4 '}{params.dec >= 0 ? '+' : ''}
               {params.dec.toFixed(6)}{'\u00b0'}
             </>
           )}
+          {params.hasWindow && !badWindow && ` · Requested MJD ${params.start}–${params.end} UTC`}
         </p>
       </header>
 
+      {badWindow && <p className="status error">The requested epoch needs both a start and a later end in MJD.</p>}
       {badTarget && (
         <p className="status error">
           Missing target: open this page as spectrum.html#ra=&lt;deg&gt;&amp;dec=&lt;deg&gt;
