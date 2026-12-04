@@ -21,14 +21,20 @@ The six detector tiles occupy three columns. RGB is a separate spatial view.
 Images only, Images + spectrum and Spectrum only select the workspace focus.
 
 **Show measurement aperture** optionally displays the extraction radius and
-background annulus. **Median guide (display only)** defaults off. If enabled,
-it connects median anchors with straight segments, separately by release,
-using at most eight equal-count groups per detector and at least three
-complete-aperture samples per anchor. Partial measurements do not enter the
-guide. Straight segments cannot overshoot their anchors. Gaps larger than
+background annulus. **Spectrum guide (display only)** defaults off. Choose
+**Robust guidance spline** for a shape-preserving cubic Hermite curve in
+wavelength, or **Median segments** for straight lines. Both use the same
+median anchors, separately by release, with at most eight equal-count groups
+per detector and at least three complete-aperture samples per anchor. The spline
+stays between neighboring anchor fluxes and ends at the outermost anchors.
+Switching to frequency displays the same guide on the transformed axis. Gaps larger than
 `max(0.2 µm, 3 × larger CBAND)` remain open. Median anchors are display aids,
 not physical fits, and do not modify or reject any measurement or enter CSV
 exports. Three samples do not guarantee resistance to multiple outliers.
+
+The spline uses the interval slope at each outer endpoint and the weighted
+harmonic mean of adjacent slopes at interior anchors. It sets the tangent to
+zero at plateaus and reversals. [Interior slope formula](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.PchipInterpolator.html#notes)
 
 **Aperture pixels** defaults to **Complete apertures only**. **Usable pixels
 (include partial)** remains available for diagnostic inspection. Its open
@@ -124,7 +130,7 @@ We inspected the public implementation at commit
 and `SpherexViewerTab.createGuideData`. Its aperture sums surviving pixels
 rather than requiring a complete aperture. That explains why it can show
 many more points on a masked bright star. Our usable-pixel mode adopts that
-selection principle and the revised optional guide uses median anchors without cubic interpolation.
+selection principle. Both optional display guides use complete-aperture median anchors.
 Attribution and the MIT license are in `THIRD_PARTY_NOTICES.md`.
 
 This is not numerical parity with its full pipeline. AstroToolBox defaults
@@ -148,7 +154,7 @@ the ordinate remains Fν in either view.
 The highlighted maximum is the **largest plotted Fν sample**, not a fitted
 line, statistically established feature, or peak in Fλ. When partial apertures
 are present it is labelled the largest plotted value instead of a source peak.
-The optional median guide is only a visual aid for these non-simultaneous samples.
+The optional guides illustrate the trend among these non-simultaneous samples.
 Wavelength-dependent PSF losses, neighbour contamination and local-background
 subtraction can change the shape. Extended emission in the annulus is removed;
 uncatalogued neighbours are not automatically deblended.

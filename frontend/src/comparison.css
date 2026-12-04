@@ -178,7 +178,11 @@ body { margin: 0; }
 .spectrum-summary { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 11px; }
 .spectrum-summary strong { color: #f2d191; font-weight: 500; }
 .spectrum-detectors { display: flex; flex-wrap: wrap; gap: 10px; }
-.spectral-point { font-size: 11px; color: #cbe1f2; }
+.spectral-point {
+  position: absolute; inset: auto 8px 4px; margin: 0; padding: 5px 8px;
+  width: fit-content; max-width: calc(100% - 16px); pointer-events: none;
+  font-size: 11px; color: #cbe1f2; background: #101b27f2; border-radius: 4px;
+}
 .spectral-warning { color: #efc887; font-size: 11px; }
 .spectrum-options { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; }
 .compare-page .spectrum-options label { font-size: 11px; }

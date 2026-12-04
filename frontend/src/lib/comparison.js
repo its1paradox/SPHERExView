@@ -15,6 +15,7 @@ export function comparisonUrl(ra, dec, size, survey, release = 'all') {
 
 export function readState(hash = '') {
   const p = new URLSearchParams(hash.replace(/^#/, ''));
+  const guide = p.get('speclines');
   let ranges = {};
   try { ranges = JSON.parse(p.get('ranges') || '{}'); } catch { /* validated at build */ }
   const form = {
@@ -38,7 +39,8 @@ export function readState(hash = '') {
     imageView: p.get('images') === 'rgb' ? 'rgb' : 'detectors',
     rgbBackground: p.get('rgbbg') === 'neutral' ? 'neutral' : 'shared',
     spectrumFrequency: p.get('specfreq') === '1', spectrumLocalSky: p.get('specsky') !== '0',
-    spectrumLines: p.get('speclines') === '1', showAperture: p.get('apertureoverlay') === '1',
+    spectrumGuide: guide === '1' ? 'median' : guide === 'spline' ? 'spline' : 'off',
+    showAperture: p.get('apertureoverlay') === '1',
     spectrumComplete: p.get('speccomplete') !== '0',
     mode: ['color', 'wavelength'].includes(p.get('mode')) ? p.get('mode') : 'gray',
     wavelengthStrength: bounded('wavestrength', 1, 0, 1),
@@ -87,7 +89,8 @@ export function stateHash(form, display, epoch, pin) {
   for (const [key, field] of Object.entries({ refgain: 'referenceGain', colorsigma: 'colorSigma', colorstrength: 'colorStrength', colorwhite: 'colorWhite', wavestrength: 'wavelengthStrength', wavewhite: 'wavelengthWhite' })) if (display[field] !== '' && display[field] !== undefined) p.set(key, display[field]);
   p.set('invert', display.invert ? '1' : '0'); p.set('smooth', display.smooth ? '1' : '0');
   p.set('specfreq', display.spectrumFrequency ? '1' : '0'); p.set('specsky', display.spectrumLocalSky ? '1' : '0');
-  p.set('speclines', display.spectrumLines ? '1' : '0'); p.set('apertureoverlay', display.showAperture ? '1' : '0');
+  p.set('speclines', display.spectrumGuide === 'spline' ? 'spline' : display.spectrumGuide === 'median' ? '1' : '0');
+  p.set('apertureoverlay', display.showAperture ? '1' : '0');
   p.set('speccomplete', display.spectrumComplete ? '1' : '0');
   p.set('imagearea', display.imageFraction ?? 50);
   p.set('workspace', ['images', 'spectrum'].includes(display.workspaceLayout) ? display.workspaceLayout : 'split');

@@ -90,10 +90,35 @@ const median = values => {
   return sorted.length % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
 };
 
-// Display-only medians. At least three samples per anchor prevent a single
-// exposure becoming an anchor; straight segments cannot introduce extrema.
-// Raw measurements, their errors, and CSV exports are never clipped or binned.
-export function spectrumGuides(points) {
+// Sample a shape-preserving cubic Hermite spline in wavelength space.
+// Adjacent secants set the end slopes. Interior slopes use the Fritsch–Butland
+// weighted harmonic mean, with a horizontal tangent at a plateau or reversal.
+function splineCurve(anchors) {
+  const widths = anchors.slice(1).map((b, i) => b.wavelength - anchors[i].wavelength);
+  const slopes = widths.map((width, i) => (anchors[i + 1].flux - anchors[i].flux) / width);
+  const tangents = anchors.map((_, i) => {
+    if (i === 0) return slopes[0];
+    if (i === anchors.length - 1) return slopes[i - 1];
+    const left = slopes[i - 1], right = slopes[i];
+    if (!left || !right || Math.sign(left) !== Math.sign(right)) return 0;
+    const w1 = 2 * widths[i] + widths[i - 1], w2 = widths[i] + 2 * widths[i - 1];
+    return (w1 + w2) / (w1 / left + w2 / right);
+  });
+  const curve = [anchors[0]];
+  for (const [i, width] of widths.entries()) {
+    const a = anchors[i], b = anchors[i + 1];
+    for (let step = 1; step < 16; step++) {
+      const t = step / 16, u = 1 - t;
+      const flux = a.flux + t * t * (3 - 2 * t) * (b.flux - a.flux)
+        + width * t * u * (u * tangents[i] - t * tangents[i + 1]);
+      curve.push({ wavelength: a.wavelength + t * width, flux });
+    }
+    curve.push(b);
+  }
+  return curve;
+}
+
+export function spectrumGuides(points, style = 'median') {
   const groups = new Map();
   for (const p of points) {
     if (p.partial || !Number.isFinite(p.wavelength) || !Number.isFinite(p.flux)) continue;
@@ -122,7 +147,7 @@ export function spectrumGuides(points) {
       const grouped = new Map();
       for (const a of candidates) grouped.set(a.wavelength,[...(grouped.get(a.wavelength)||[]),a.flux]);
       const anchors = [...grouped].sort(([a],[b])=>a-b).map(([wavelength,fluxes])=>({wavelength,flux:median(fluxes)}));
-      return anchors.length < 2 ? [] : [{release, anchors, curve:anchors}];
+      return anchors.length < 2 ? [] : [{ release, anchors, curve: style === 'spline' ? splineCurve(anchors) : anchors }];
     });
   });
 }
@@ -160,7 +185,7 @@ export function spectrumCsv(points, sky, recipe, epoch, subtractSky = false, com
     `# aperture radius ${recipe.aperture_radius_arcsec} arcsec; annulus ${1.5 * recipe.aperture_radius_arcsec}-${2.5 * recipe.aperture_radius_arcsec} arcsec; supplied background: ${recipe.background}`,
     `# Local annulus subtraction: ${subtractSky ? 'yes' : 'no; local sky remains'}`,
     `# Aperture selection: ${completeOnly ? 'complete only' : 'usable pixels, including partial apertures'}; partial=${points.filter(p => p.partial).length}; no missing-area rescaling`,
-    '# Coverage is usable aperture area, not recovered source flux. Masked cores can bias flux and spectral shape. The optional median guide is not exported as measurements.',
+    '# Coverage is usable aperture area, not recovered source flux. Masked cores can bias flux and spectral shape. Display guides are excluded from this table.',
     '# wavelength/bandwidth/range: um; flux/error: uJy; MJD: UTC; coverage: fraction; formal independent-pixel errors only',
     '# No interpolation, missing samples omitted; wavelength-dependent PSF losses and non-simultaneity can change spectral shape',
     columns.join(','), ...points.map(p => columns.map(c => quote(p[c])).join(',')),
