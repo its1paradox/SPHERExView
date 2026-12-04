@@ -102,7 +102,7 @@ export default function ResearchDashboard() {
   return <div className="research-dashboard">
     <header className="research-header"><a href="index.html" className="research-brand">SPHERExView <span>RESEARCH WORKSPACE</span></a><span className="research-private">This browser’s library</span></header>
     <main className="research-main">
-      <section className="research-intro"><div><p className="research-eyebrow">OBSERVE · COMPARE · REVISIT</p><h1>Your research library</h1><p>Saved sky fields, scientific recipes and data. Pick up where you left off.</p></div><dl className="research-totals"><div><dt>Saved targets</dt><dd>{history.targets.length}</dd></div><div><dt>Stored on this device</dt><dd>{formatBytes(history.bytes)}</dd></div></dl></section>
+      <section className="research-intro"><div><h1>Your research library</h1><p>Saved sky fields, scientific recipes and data. Pick up where you left off.</p></div><dl className="research-totals"><div><dt>Saved targets</dt><dd>{history.targets.length}</dd></div><div><dt>Stored on this device</dt><dd>{formatBytes(history.bytes)}</dd></div></dl></section>
       <section className="research-new" aria-labelledby="new-target-title"><div><h2 id="new-target-title">New target</h2><p>ICRS · decimal degrees</p></div><form onSubmit={start}>
         <label className="research-coordinates">RA, Dec<input aria-label="New target coordinates" placeholder="133.7599588 −7.2449993" value={coords} onChange={e => setCoords(e.target.value.replaceAll('−','-'))} required /></label>
         <label>Field width (arcsec)<input aria-label="New field width" type="number" min="24" max={MAX_FIELD_ARCSEC} step="any" value={size} onChange={e => setSize(e.target.value)} required /></label>

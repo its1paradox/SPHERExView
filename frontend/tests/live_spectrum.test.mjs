@@ -107,6 +107,34 @@ test('median guide preserves negative flux, leaves large gaps and cannot oversho
   assert.equal(spectrumGuides([...points,...points.map(p=>({...p,wavelength:p.wavelength+1}))]).length,2);
 });
 
+test('robust spline stays within local medians and breaks at unsupported wavelengths', () => {
+  const points = [[1,-10],[1.02,-10],[1.08,20],[1.09,12],[1.14,12]].flatMap(([wavelength,flux]) =>
+    [flux,flux,9999].map(value => ({detector:1, release:'dr1', wavelength, flux:value, bandwidth:.01})));
+  const distant = points.map(p => ({...p, wavelength:p.wavelength+1}));
+  const otherRelease = points.map(p => ({...p, release:'qr3', flux:1}));
+  const partial = points.map(p => ({...p, partial:true, flux:8000}));
+  const input = [...distant,...otherRelease,...partial,...points].reverse();
+  const original = structuredClone(input);
+  const guides = spectrumGuides(input, 'spline');
+  assert.equal(guides.length,3);
+  const [first, second] = guides.filter(g => g.release==='dr1');
+  assert.ok(first.curve.at(-1).wavelength < second.curve[0].wavelength);
+  assert.ok(guides.find(g=>g.release==='qr3').curve.every(p=>p.flux===1));
+  assert.deepEqual(first.anchors.map(p=>p.flux),[-10,-10,20,12,12]);
+  for (const [i,b] of first.anchors.slice(1).entries()) {
+    const a=first.anchors[i];
+    assert.ok(first.curve.includes(a) && first.curve.includes(b));
+    const inside=first.curve.filter(p=>p.wavelength>a.wavelength && p.wavelength<b.wavelength);
+    assert.ok(inside.length > 0);
+    assert.ok(inside.every(p=>p.flux>=Math.min(a.flux,b.flux) && p.flux<=Math.max(a.flux,b.flux)));
+  }
+  // Both ends of the rising interval have horizontal tangents. Its cubic
+  // at t=1/4 is 5/32 of the transition, distinct from a straight segment.
+  const quarter = first.curve.find(p=>Math.abs(p.wavelength-1.035)<1e-12);
+  assert.equal(quarter.flux, -10+30*5/32);
+  assert.deepEqual(input,original);
+});
+
 test('coordinate discrepancy is measured on the sphere including RA wrap', () => {
   assert.ok(Math.abs(separationArcsec({ra:133.7599588,dec:-7.2449993},{ra:133.7599588,dec:-7.2432771})-6.19992)<1e-7);
   assert.ok(Math.abs(separationArcsec({ra:359.999,dec:0},{ra:.001,dec:0})-7.2)<1e-6);

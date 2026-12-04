@@ -49,10 +49,11 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
   }, []);
   useEffect(() => setActive(null), [epoch, index, subtractSky, completeOnly]);
   const points = useMemo(() => spectrumAt(epoch, index, subtractSky, completeOnly), [epoch, index, subtractSky, completeOnly]);
-  const guides = useMemo(() => spectrumGuides(points), [points]);
+  const guideStyle = display.spectrumGuide;
+  const guides = useMemo(() => guideStyle === 'off' ? [] : spectrumGuides(points, guideStyle), [points, guideStyle]);
   const availability = useMemo(() => spectrumDiagnostics(epoch, index, subtractSky, completeOnly), [epoch, index, subtractSky, completeOnly]);
   const peak = points.reduce((best, p) => !best || p.flux > best.flux ? p : best, null);
-  const values = [...points.flatMap(p => [p.flux - p.error, p.flux + p.error]), ...(display.spectrumLines ? guides.flatMap(g => g.curve.map(p => p.flux)) : [])];
+  const values = points.flatMap(p => [p.flux - p.error, p.flux + p.error]);
   const low = Math.min(0, ...values), high = Math.max(1, ...values), pad = (high - low) * .08;
   const ymin = low - pad, ymax = high + pad;
   const W = plotWidth, H = plotHeight, left = 78, right = W - 20, top = 22, bottom = H - 51;
@@ -88,9 +89,19 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
     </div>
     {!subtractSky && <div className="spectrum-availability" role="status"><strong>Local sky is included in these aperture sums.</strong> Residual background can dominate the flux and mimic spectral features.</div>}
     <div className="spectrum-options">
-      <label className="compare-check"><input type="checkbox" checked={display.spectrumLines} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, spectrumLines: checked })); }} />Median guide (display only)</label>
+      <label>Spectrum guide (display only)
+        <select aria-label="Spectrum guide" value={guideStyle} onChange={e => {
+          const spectrumGuide = e.target.value;
+          setDisplay(d => ({ ...d, spectrumGuide }));
+        }}>
+          <option value="off">Off</option>
+          <option value="spline">Robust guidance spline</option>
+          <option value="median">Median segments</option>
+        </select>
+      </label>
       <label className="compare-check"><input type="checkbox" checked={display.showAperture} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, showAperture: checked })); }} />Show measurement aperture</label>
     </div>
+    {guideStyle !== 'off' && points.length > 0 && !guides.length && <p className="spectrum-note">Too few complete measurements at nearby wavelengths to draw a guide.</p>}
     {(availability.partial > 0 || availability.total > availability.usable) && <div className="spectrum-availability" role="status">
       <strong>{availability.usable} of {availability.total} exposures shown{availability.partial > 0 ? ` · ${availability.partial} partial apertures (open dots)` : ''}.</strong>{' '}
       {availability.partial > 0 && <span>Partial measurements sum only usable pixels. Masked star cores are excluded; varying missing flux can change the spectral shape and apparent peak. Coverage is area, not recovered star light. </span>}
@@ -105,8 +116,8 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
         {Array.from({ length: 5 }, (_, i) => ymin + (ymax - ymin) * i / 4).map(v => <g key={v}><line x1={left} x2={right} y1={y(v)} y2={y(v)} stroke="#2b3c4d" /><text x={left - 9} y={y(v) + 4} textAnchor="end" fill="#a8bfd0" fontSize="11">{number(v)}</text></g>)}
         {xTicks.filter(v => v >= xmin && v <= xmax).map(v => { const pos = left + (v - xmin) / (xmax - xmin) * (right - left); return <g key={v}><line x1={pos} x2={pos} y1={top} y2={bottom} stroke="#253646" /><text x={pos} y={bottom + 20} textAnchor="middle" fill="#a8bfd0" fontSize="12">{v}</text></g>; })}
         <line x1={left} x2={right} y1={y(0)} y2={y(0)} stroke="#6d8193" strokeDasharray="4 4" />
-        {display.spectrumLines && <g className="spectrum-guides" aria-label="Median anchors with straight segments, visual guide only" pointerEvents="none">{guides.map(({ curve, release }, i) => <path key={i} d={curve.map((p, j) => `${j ? 'L' : 'M'}${x(p.wavelength)},${y(p.flux)}`).join(' ')} fill="none" stroke="#ff626b" strokeWidth="1.6" strokeDasharray={release === 'qr3' ? '5 3' : undefined} />)}</g>}
-        {points.map((p, i) => <g key={`${p.obs_id}-${p.detector}`} stroke={DETECTOR_COLORS[p.detector - 1]} onPointerEnter={() => setActive(i)}>
+        {guides.length > 0 && <g className="spectrum-guides" aria-label={guideStyle === 'spline' ? 'Robust guidance spline' : 'Median segments'} pointerEvents="none">{guides.map(({ curve, release }, i) => <path key={i} d={curve.map((p, j) => `${j ? 'L' : 'M'}${x(p.wavelength)},${y(p.flux)}`).join(' ')} fill="none" stroke="#ff626b" strokeWidth="1.6" strokeDasharray={release === 'qr3' ? '5 3' : undefined} />)}</g>}
+        {points.map((p, i) => <g key={`${p.obs_id}-${p.detector}`} stroke={DETECTOR_COLORS[p.detector - 1]} onPointerEnter={() => setActive(i)} onPointerLeave={() => setActive(null)}>
           <title>{`${p.release?.toUpperCase() || "Unknown release"} · D${p.detector} · ${number(p.wavelength)} µm · ${number(frequencyTHz(p.wavelength))} THz\nFν ${number(p.flux)} ± ${number(p.error)} µJy\nLocal annulus contribution: ${number(p.background_flux)} µJy\nUsable aperture area: ${number(p.aperture_coverage * 100)}%${p.partial ? "; partial flux, missing pixels not recovered" : "; complete"}\nCBAND ${number(p.bandwidth)} µm; aperture λ ${number(p.lambda_min)}–${number(p.lambda_max)} µm\nMJD ${p.mjd.toFixed(6)} UTC · ${p.obs_id}`}</title>
           <line x1={x(p.wavelength)} x2={x(p.wavelength)} y1={y(p.flux - p.error)} y2={y(p.flux + p.error)} opacity=".65" />
           <line x1={x(p.lambda_min)} x2={x(p.lambda_max)} y1={y(p.flux)} y2={y(p.flux)} opacity=".35" />
@@ -115,12 +126,12 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
         <text x={(left + right) / 2} y={H - 8} textAnchor="middle" fill="#e0e9f2" fontSize="13">{frequency ? 'Frequency (THz)' : 'Wavelength (µm)'}</text>
         <text transform={`translate(18 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" fill="#e0e9f2" fontSize="13">Aperture flux density Fν (µJy)</text>
       </svg>
+      {selected && <p className="spectral-point">{selected.release?.toUpperCase()} · D{selected.detector} · {number(selected.wavelength)} µm · {number(selected.flux)} ± {number(selected.error)} µJy · CBAND {number(selected.bandwidth)} µm · MJD {selected.mjd.toFixed(5)} UTC · {number(selected.aperture_coverage * 100)}% usable aperture area{selected.partial ? " · partial flux" : ""}</p>}
       {!points.length && <div className="spectrum-empty">{recipe?.include_spectra === false ? 'Images-only result. Enable Precompute aperture spectra and rebuild to explore measurements.' : sky ? epoch?.spectra?.length ? 'No aperture measurements meet the selected pixel and background requirements at this position.' : 'No precomputed aperture samples in this result. Rebuild coadds; inspect input provenance if calibration is unavailable.' : 'Hover any detector or the RGB tile to explore. Click to pin a spectrum.'}</div>}
     </div>
     <div className="spectrum-summary"><div className="spectrum-detectors">{DETECTOR_COLORS.map((c, i) => <span key={i} style={{ color: c }}>● D{i + 1}: {points.filter(p => p.detector === i + 1).length}</span>)}</div><strong>{peak ? `${availability.partial ? "Largest plotted Fν (partial apertures included)" : "Largest plotted Fν"}: ${number(peak.flux)} ± ${number(peak.error)} µJy at ${number(peak.wavelength)} µm (${number(frequencyTHz(peak.wavelength))} THz)` : 'No measured samples'}</strong></div>
-    {selected && <p className="spectral-point">{selected.release?.toUpperCase()} · D{selected.detector} · {number(selected.wavelength)} µm · {number(selected.flux)} ± {number(selected.error)} µJy · CBAND {number(selected.bandwidth)} µm · MJD {selected.mjd.toFixed(5)} UTC · {number(selected.aperture_coverage * 100)}% usable aperture area{selected.partial ? " · partial flux" : ""}</p>}
     <p className="spectrum-method-summary">{subtractSky ? 'Local annulus subtracted' : 'Local sky retained'} · r = {recipe?.aperture_radius_arcsec ?? 12.4}″ · formal 1σ · native PSFs, no aperture correction</p>
-    <details className="spectrum-method"><summary>Measurement method &amp; limitations</summary><p className="spectrum-note"><strong>{subtractSky ? "Local annulus subtracted." : recipe?.background === "zodi" ? "ZODI model subtracted; local sky remains." : "No background subtraction; sky remains."}</strong> r = {recipe?.aperture_radius_arcsec ?? 12.4}″; source-masked sky annulus {1.5 * (recipe?.aperture_radius_arcsec ?? 12.4)}–{2.5 * (recipe?.aperture_radius_arcsec ?? 12.4)}″. All usable sampled wavelengths in this epoch. Red guides: independent per release (DR1 solid, QR3 dashed), using straight segments between median anchors (at least three complete samples each); large wavelength gaps stay open. This is not a spectral fit. Filled dots: complete apertures; open dots: partial flux, without correction for missing pixels. Bars: formal 1σ and aperture wavelength range. Native PSFs, no aperture correction; samples are not simultaneous. Hover previews temporarily; leaving the image restores the pin.</p></details>
+    <details className="spectrum-method"><summary>Measurement method &amp; limitations</summary><p className="spectrum-note"><strong>{subtractSky ? "Local annulus subtracted." : recipe?.background === "zodi" ? "ZODI model subtracted; local sky remains." : "No background subtraction; sky remains."}</strong> r = {recipe?.aperture_radius_arcsec ?? 12.4}″; source-masked sky annulus {1.5 * (recipe?.aperture_radius_arcsec ?? 12.4)}–{2.5 * (recipe?.aperture_radius_arcsec ?? 12.4)}″. All usable sampled wavelengths in this epoch. The red display guide uses median anchors with at least three complete samples each. Choose straight segments or a shape-preserving cubic spline. Each release has its own guide (DR1 solid, QR3 dashed), with breaks at large wavelength gaps. Filled dots: complete apertures; open dots: partial flux, without correction for missing pixels. Bars: formal 1σ and aperture wavelength range. Native PSFs, no aperture correction; samples are not simultaneous. Hover previews temporarily; leaving the image restores the pin.</p></details>
     {failures > 0 && <p className="spectral-warning">{failures} accepted coadd exposures lack aperture calibration. Inspect input provenance.</p>}
   </section>;
 }

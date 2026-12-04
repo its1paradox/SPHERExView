@@ -14,7 +14,6 @@
 .research-private { font-size:12px; color:var(--soft); }
 .research-main { max-width:1450px; padding:40px 25px; margin:auto; }
 .research-intro { display:flex; justify-content:space-between; align-items:center; gap:24px; margin-bottom:30px; }
-.research-eyebrow { color:#83bad9; letter-spacing:.16em; font-size:10px; margin:0 0 10px; }
 .research-dashboard h1 { font-size:32px; font-weight:600; letter-spacing:-.035em; margin:0 0 7px; }
 .research-dashboard h2 { font-size:17px; font-weight:600; margin:0; }
 .research-dashboard p { margin:6px 0; color:var(--soft); }
