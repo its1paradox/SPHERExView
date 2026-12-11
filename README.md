@@ -4,8 +4,9 @@ SPHERExView lets you explore WISE and SPHEREx images of the same patch of
 sky. Browse observations by date, blink between epochs, compare the six
 SPHEREx detectors, and request a spectrum at a selected position.
 
-The app runs locally in your browser. It retrieves SPHEREx DR1 and QR3 images and
-spectra from NASA/IPAC IRSA, and time-resolved unWISE images through WiseView.
+The hosted viewer processes archive data on AWS Lightsail. The same Python backend
+can run on a local machine. It retrieves SPHEREx DR1 and QR3 products from
+NASA/IPAC IRSA and time-resolved unWISE images through WiseView.
 
 ## Run the app
 
@@ -40,34 +41,27 @@ tool are retained automatically, with one entry per exact coordinates, field
 width, survey and release selection. Each tool remembers its own recipe and
 display settings. The library link in either viewer returns to this dashboard.
 
-History and results live **on the user's device in IndexedDB**, not in a
-per-user server archive. Each saved response includes its numerical data and
-provenance. All raw timeline frame pixels and detector FITS/manifest exports
-are downloaded into local storage before the snapshot is marked saved.
-Revisiting an unchanged recipe reads these local files, including after the
-server cache expires. This still requires loading the web application itself;
-it is not a fully offline installable app.
+The server keeps completed products on disk and indexes recipes in SQLite. An
+unchanged recipe can reopen immediately from the index. The index includes the
+backend code and science dependency versions. Use **Refresh data** to query the
+archive again for later deliveries. A failed refresh preserves the earlier
+published result. The dashboard shows when a recipe was checked and whether its
+products are still available.
 
-The dashboard reports actual saved payload bytes per field (excluding browser
-database overhead), split into timeline data, pixels, detector data and exports.
-It never adds the sizes of the shared server cache to a user's local total.
+The detector viewer retrieves an image overview and the aperture measurements
+at the selected grid cell. Changing aperture or background selection at that
+cell reuses the same measurements. FITS cubes and manifests download when
+requested. The raw SPHEREx and WISE timelines load displayed and reference
+frame pixels on demand. Combined SPHEREx epoch coadds still travel together for
+their sequence-wide color scale. Older browser snapshots remain available in
+IndexedDB. The dashboard's device byte count refers to these offline files.
 
-- **Refresh data:** explicitly query the selected tool again. Every eligible
-  observation remains in scope. A complete replacement is committed atomically;
-  failures or device quota errors preserve the previous snapshot. Reopen normally
-  to view the previous saved result; use Refresh again to retry. The weekly
-  reminder does not claim that new observations are available.
-- **Clear cached files:** delete local result payloads while retaining the target
-  and recipes. Opening a tool rebuilds the deleted products.
-- **Remove target and data:** delete the local entry and its results. Neither
-  action affects files separately exported to the user's downloads folder.
-- **Protect local storage:** request browser persistence. The browser may decline.
-  Browser quotas still apply, and clearing site data deletes the library. Export
-  important FITS/manifests for long-term retention. There is no cross-device sync.
-
-Raw archive FITS are processed by the Python backend; processing has not moved
-into the browser. They are shared by immutable URL in a bounded source cache,
-not duplicated per user. The browser stores the generated research products.
+The library is private to a random key in the browser's site storage. If you
+clear that key or switch browser profiles, you lose access to that library.
+The server retains the recipes after product expiry, so an expired entry can
+be rebuilt. **Clear cached products** preserves the recipes. **Remove target
+and data** removes the field and its associated history. Export important
+FITS and provenance for permanent retention.
 
 ### Server storage policy
 
@@ -92,14 +86,11 @@ failure; abandoned scratch is removed on restart. These are storage budgets,
 **not observation-count limits**. Insufficient working capacity returns an explicit
 error rather than substituting a scientifically incomplete subset.
 
-On startup, known legacy source FITS, comparison products and timeline JSON
-pixels move into managed storage and become eligible for eviction. Old server-only
-result links can therefore expire; the saved local recipe can rebuild them. No
-server search-history API or per-user history files are created. Temporary transfers
-use a random browser key in headers, never in shared URLs. Search history from
-before this feature cannot be reconstructed automatically.
-
-No new database server, storage subscription or paid service is required.
+Lightsail sets an 8 GiB shared result budget and expires fields after 30 idle
+days. Capacity pressure can evict an idle field sooner. Recipe history and
+products share the existing mounted volume and survive container replacement.
+Source FITS remain shared across fields. Comparison downloads use up to four
+workers and the coadd processes exposures in the original deterministic order.
 
 The WISE timeline is also available directly at `timeline.html`; older
 `index.html#ra=…&dec=…` bookmarks continue to open the timeline.

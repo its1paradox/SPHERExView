@@ -186,6 +186,71 @@ def test_cancelled_build_stops_before_download(tmp_path):
         dc.build(dc.Recipe(ra=1, dec=2), tmp_path, lambda *a: None, cancel, query=lambda *a, **k: [image()], downloader=download)
 
 
+def test_retained_comparison_reuses_job_and_every_cell_matches_legacy_maps(tmp_path, monkeypatch):
+    from backend.app import comparison_api, hosting, research
+    import time
+    monkeypatch.setenv('SPHEREX_CACHE_DIR', str(tmp_path))
+    monkeypatch.setenv('SPHEREX_PUBLIC_LIMITS', '1')
+    monkeypatch.setenv('SPHEREX_MIN_FREE_GB', '0')
+    builds = []
+    build = dc.build
+    rows = [image(1, obs='a'), image(2, obs='b')]
+    def loader(path, im, recipe, wcs, n):
+        sample = samples()
+        values = np.arange(n*n, dtype='<f4').reshape(n,n) - 7
+        values[0,0] = np.nan
+        sample.spectrum = {key: values + offset + dc.detector_of(im) for offset, key in enumerate(dc.spectrum.UNITS)}
+        return sample
+    def build_test(*args):
+        builds.append(args[0])
+        return build(*args, query=lambda *a, **k: rows, downloader=lambda url: 'fixture', loader=loader)
+    monkeypatch.setattr(dc, 'build', build_test)
+    client = TestClient(app)
+    recipe = dict(ra=1, dec=2, size_arcsec=24.8)
+    key = {'X-Research-Key': 'a'*64, 'X-Research-Target': 'b'*32}
+    headers = {**key, 'X-Research-View': json.dumps(dict(ra=1, dec=2, size=24.8, survey='wide', release='all'))}
+    endpoint = '/api/detector-comparison'
+    def run(h):
+        job = client.post(endpoint, json=recipe, headers=h).json()['job_id']
+        url = f'{endpoint}/{job}'
+        for _ in range(400):
+            state = client.get(url, headers=h).json()
+            if state['status'] in ('complete','error'): break
+            time.sleep(.01)
+        assert state['status'] == 'complete', state
+        return job, url
+    legacy_job, legacy = run(key)
+    original = client.get(legacy+'/result', headers=key).json()['epochs'][0]['spectra']
+    job, url = run(headers)
+    response = client.get(url+'/result', headers=headers)
+    assert response.headers['X-Research-Storage'] == 'server'
+    epoch = response.json()['epochs'][0]
+    assert epoch['spectra_deferred'] and all('maps' not in s for s in epoch['spectra'])
+    assert client.get(url+'/result', headers=key).json()['epochs'][0]['spectra'] == original
+    for cell in range(16):
+        payload = client.get(url+f'/spectra/0/cell/{cell}', headers=key).json()
+        assert payload['count'] == 2 and payload['index'] == cell
+        for name, encoded in payload['maps'].items():
+            expected = b''.join(base64.b64decode(s['maps'][name]['data_b64'])[4*cell:4*cell+4] for s in original)
+            assert base64.b64decode(encoded['data_b64']) == expected
+    assert client.get(url+'/spectra/0/cell/16', headers=key).status_code == 422
+    assert client.get(url+'/spectra/0/cell/0', headers={**key,'X-Research-Key':'c'*64}).status_code == 410
+    with comparison_api._lock: comparison_api._jobs.pop(job)
+    lease = hosting.acquire()
+    try:
+        assert client.post(endpoint, json=recipe, headers=headers).json()['job_id'] == job
+        assert client.post(endpoint, json={**recipe,'ra':1.0000001}, headers=headers).status_code == 429
+        assert client.post(endpoint, json=recipe, headers={**headers,'X-Research-Refresh':'1'}).status_code == 429
+    finally:
+        lease.release()
+    assert len(builds) == 2 and legacy_job != job
+    monkeypatch.setenv('SPHEREX_RESULT_TTL_SECONDS','-1')
+    research.maintain_outputs()
+    history = client.get('/api/research/history', headers={'X-Research-Key':'a'*64}).json()
+    assert history['targets'][0]['tools']['detectors']['status'] == 'expired'
+    assert run(headers)[0] != job and len(builds) == 3
+
+
 def test_api_rejects_invalid_recipes_and_export_paths():
     client = TestClient(app)
     assert client.post('/api/detector-comparison', json={'ra': 360, 'dec': 0}).status_code == 422

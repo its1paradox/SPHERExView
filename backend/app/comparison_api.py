@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import os
 import re
 import threading
@@ -11,13 +12,15 @@ from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from astropy.io import fits
 
 from . import detector_comparison as dc
 from . import spherex_client as sx
 from . import releases
 from . import hosting
 from . import research
+from . import library
 
 router = APIRouter(prefix="/api/detector-comparison", tags=["detector comparison"])
 _max_jobs = int(os.getenv("SPHEREX_MAX_COMPARISONS", "2"))
@@ -44,20 +47,22 @@ def _run(job_id, recipe, cancel):
         result = dc.build(recipe, result_dir(job_id), progress, cancel)
         path = result_dir(job_id)
         # Publish only after all six slots in every epoch have been resolved.
-        tmp = path / "result.tmp"
-        encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
-        research.maintain_outputs(research.workspace(), len(encoded.encode()))
-        tmp.write_text(encoded)
-        tmp.replace(path / "result.json")
+        filename = 'overview.json' if research.view.get() else 'result.json'
+        research.write_json(path / 'result.tmp', result)
         research.maintain_outputs(research.workspace())
+        (path / 'result.tmp').replace(path / filename)
+        if research.view.get():
+            accepted = sum(row['status'] == 'accepted' for row in result.get('inputs', []))
+            library.publish(research.workspace(), 'detectors', library.recipe_key('comparison', recipe.model_dump(mode='json')),
+                            job_id, research.view.get(), accepted < result.get('n_selected', 0))
         with _lock:
             _jobs[job_id].update(status="complete", message="Comparison ready")
     except dc.Cancelled:
-        (result_dir(job_id) / "result.json").unlink(missing_ok=True)
         with _lock:
             _jobs[job_id].update(status="cancelled", message="Cancelled")
     except Exception as exc:
-        (result_dir(job_id) / "result.json").unlink(missing_ok=True)
+        for name in ('overview.json', 'result.json', 'result.tmp'):
+            (result_dir(job_id) / name).unlink(missing_ok=True)
         with _lock:
             _jobs[job_id].update(status="error", message=str(exc))
 
@@ -80,6 +85,10 @@ def start_comparison(recipe: dc.Recipe):
         raise HTTPException(410, str(exc)) from exc
     hosting.validate_comparison(recipe)
     workspace = research.current.get()
+    if research.view.get() and not research.refresh.get():
+        existing = library.lookup(workspace, 'detectors', library.recipe_key('comparison', recipe.model_dump(mode='json')))
+        if existing and (result_dir(existing['product'])/'overview.json').is_file():
+            return {'job_id': existing['product'], 'status': 'complete'}
     lease = hosting.acquire()
     job_id = None
     try:
@@ -114,7 +123,7 @@ def comparison_status(job_id: str):
         job = _jobs.get(job_id)
         if job and job.get("workspace") == (str(research.current.get()) if research.current.get() else None):
             return {"job_id": job_id, **{key: value for key, value in job.items() if key not in ("cancel", "workspace")}}
-    if (path / "result.json").is_file():
+    if (path / "result.json").is_file() or (path / 'overview.json').is_file():
         return {"job_id": job_id, "status": "complete", "message": "Comparison ready"}
     raise HTTPException(404, "Comparison not found")
 
@@ -134,14 +143,62 @@ def cancel_comparison(job_id: str):
 
 def _completed(job_id):
     path = result_dir(job_id)
-    if not (path / "result.json").is_file():
+    if not (path / "result.json").is_file() and not (path / 'overview.json').is_file():
         raise HTTPException(410, "Temporary comparison expired or is not complete. Refresh the target to rebuild it.")
     return path
 
 
 @router.get("/{job_id}/result")
 def comparison_result(job_id: str):
-    return FileResponse(_completed(job_id) / "result.json", media_type="application/json")
+    path = _completed(job_id)
+    overview = path / 'overview.json'
+    if overview.is_file():
+        if research.view.get():
+            return research.retained_response(overview, overview.stat().st_mtime)
+        return StreamingResponse(_full_result(path), media_type='application/json')
+    return FileResponse(path / "result.json", media_type="application/json")
+
+
+def _full_result(path):
+    """Stream the legacy JSON contract, materializing at most one exposure's maps at a time."""
+    def encode(value):
+        return json.dumps(value, separators=(',', ':'), allow_nan=False)
+
+    metadata = json.loads((path / 'overview.json').read_bytes())
+    epochs = metadata.pop('epochs')
+    yield encode(metadata)[:-1] + ',"epochs":['
+    for pos, epoch in enumerate(epochs):
+        samples = epoch.pop('spectra')
+        epoch.pop('spectra_deferred', None)
+        yield (',' if pos else '') + encode(epoch)[:-1] + ',"spectra":['
+        if samples:
+            with fits.open(path / f"spectrum-{epoch['index']}.fits", memmap=True) as hdus:
+                for i, sample in enumerate(samples):
+                    maps = {key: hdus[key.upper()].data[i].astype('<f4') for key in dc.spectrum.UNITS}
+                    yield (',' if i else '') + encode({**sample, 'maps': dc.encode_maps(maps)})
+        yield ']}'
+    yield ']}'
+
+
+@router.get('/{job_id}/spectra/{epoch}/cell/{index}')
+def spectrum_cell(job_id: str, epoch: int, index: int):
+    path = _completed(job_id) / f'spectrum-{epoch}.fits'
+    if epoch < 0 or index < 0 or not path.is_file():
+        raise HTTPException(404, 'Spectrum cell unavailable')
+    with fits.open(path, memmap=True) as hdus:
+        if 'FLUX' not in hdus:
+            raise HTTPException(404, 'Epoch contains no spectrum samples')
+        count, height, width = hdus['FLUX'].shape
+        if index >= height * width:
+            raise HTTPException(422, 'Cell outside the output grid')
+        top_row, col = divmod(index, width)
+        # FITS rows run opposite to the north-up API display. Preserve the
+        # exposure order, float32 bits and missing-value masks of encode_maps.
+        maps = {}
+        for key in dc.spectrum.UNITS:
+            column = hdus[key.upper()].data[:, height - 1 - top_row, col].astype('<f4')
+            maps[key] = {'dtype':'<f4', 'data_b64':base64.b64encode(column.tobytes()).decode('ascii')}
+    return {'index':index, 'count':count, 'maps':maps}
 
 
 @router.get("/{job_id}/manifest")

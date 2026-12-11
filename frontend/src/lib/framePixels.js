@@ -14,6 +14,10 @@ export function cachedPixels(frame) {
 export function rememberPixels(url, payload) {
   const data = decodeB64Float32(payload.data_b64);
   const pixels = { data, sorted: sortPixels(data) };
+  if (payload.data2_b64) {
+    pixels.data2 = decodeB64Float32(payload.data2_b64);
+    pixels.sorted2 = sortPixels(pixels.data2);
+  }
   cache.delete(url);
   cache.set(url, pixels);
   for (const key of cache.keys()) {
@@ -32,19 +36,18 @@ export function useFramePixels(frames) {
     for (const url of urls) pinned.set(url, (pinned.get(url) || 0) + 1);
     setState(s => ({ ...s, error: null }));
     (async () => {
-      for (const url of urls) {
+      await Promise.all(urls.map(async url => {
         if (cache.has(url)) {
           const pixels = cache.get(url);
           cache.delete(url); cache.set(url, pixels);
-          continue;
+          return;
         }
         const response = await fetchApi(url, { signal: controller.signal });
         if (!response.ok) throw new Error(`Image download failed (${response.status}). Select the frame again to retry.`);
         const payload = await response.json();
         if (!active) return;
         rememberPixels(url, payload);
-        setState(s => ({ revision: s.revision + 1, error: null }));
-      }
+      }));
       // Another panel may have populated this cache. Recompute contrast as
       // well as pixels when selecting a cached frame; no request is necessary.
       if (active) setState(s => ({ revision: s.revision + 1, error: null }));

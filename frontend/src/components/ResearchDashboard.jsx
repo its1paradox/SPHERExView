@@ -19,6 +19,9 @@ function ToolLink({target, tool, label}) {
       <small>{state.message}</small>
       {active && state.total > 0 && <small>{state.done || 0} / {state.total} · {Math.floor(100 * (state.done || 0) / state.total)}% of this stage</small>}
     </div>
+    {target.tools?.[tool]?.recipes?.length > 1 && <details><summary>Saved recipes ({target.tools[tool].recipes.length})</summary>
+      {target.tools[tool].recipes.map(recipe => <p key={recipe.hash}><a href={targetLink({...target,tools:{[tool]:recipe}},tool)} target="_blank" rel="noopener noreferrer">{when(recipe.checked_at)} · {recipe.status === 'expired' ? 'Rebuild' : 'Open'}</a></p>)}
+    </details>}
   </div>;
 }
 
@@ -38,20 +41,21 @@ export default function ResearchDashboard() {
   const [filter, setFilter] = useState(''), [sort, setSort] = useState('recent');
   const [dialog, setDialog] = useState(null), [working, setWorking] = useState(false);
   const modal = useRef(null), opener = useRef(null);
-  async function load() {
-    try { setHistory(await researchRequest()); setLoadError(''); }
+  async function load(sync = true) {
+    try { setHistory(await researchRequest('', {sync})); setLoadError(''); }
     catch (e) { setLoadError(e.message); }
     finally { setLoading(false); }
   }
   useEffect(() => {
     load();
     const focus = () => load();
-    const storage = event => { if (event.key === 'spherex.research.changed') load(); };
+    const local = () => load(false);
+    const storage = event => { if (event.key === 'spherex.research.changed') local(); };
     window.addEventListener('focus', focus);
     window.addEventListener('storage', storage);
-    window.addEventListener('research-change', focus);
-    const timer = window.setInterval(load, 5000);
-    return () => { window.removeEventListener('focus', focus); window.removeEventListener('storage', storage); window.removeEventListener('research-change', focus); window.clearInterval(timer); };
+    window.addEventListener('research-change', local);
+    const timer = window.setInterval(local, 5000);
+    return () => { window.removeEventListener('focus', focus); window.removeEventListener('storage', storage); window.removeEventListener('research-change', local); window.clearInterval(timer); };
   }, []);
   useEffect(() => {
     if (dialog) modal.current?.showModal();
@@ -116,20 +120,21 @@ export default function ResearchDashboard() {
         {loading ? <p role="status">Loading saved research…</p> : rows.length === 0 ? <div className="research-empty"><h3>{filter ? 'No matching targets' : 'Your next observation starts here'}</h3><p>{filter ? 'Try another coordinate or release.' : 'Enter a sky position above. Searches from either tool are saved here automatically.'}</p></div> : <div className="research-list">{rows.map(target => {
           const checked = Math.max(...Object.values(target.tools || {}).map(t => t.checked_at || 0), 0);
           const due = Object.values(target.tools || {}).some(t => ageDays(t.checked_at) >= 7);
+          const hosted = Object.values(target.tools || {}).some(t => t.remote && t.status !== 'expired');
           const partial = Object.values(target.tools || {}).some(t => t.status === 'incomplete');
           return <article className="research-row" key={target.id} aria-label={`Target ${target.ra} ${target.dec}`}>
             <div className="research-target"><div className="research-row-kicker">ICRS <span>{target.release === 'all' ? 'DR1 + QR3' : target.release.toUpperCase()}</span></div><h3><span>{target.ra}°</span> <span>{target.dec > 0 ? '+' : ''}{target.dec}°</span></h3><p>{target.size}″ field · {target.survey} survey</p><small>Visited {when(target.visited_at)}</small></div>
-            <div className="research-retention"><strong>{formatBytes(target.bytes)}</strong><span>Retained data</span><details><summary>Storage breakdown</summary><dl>{[['responses','Timeline products'],['assets','Frame pixels'],['comparisons','Detector products'],['exports','FITS & manifests']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{formatBytes(target.storage[key])}</dd></div>)}</dl></details></div>
-            <div className="research-freshness"><span className={`research-badge ${target.busy ? 'processing' : due || partial ? 'due' : ''}`}>{target.busy ? 'Processing' : target.tools?.detectors?.pending ? 'Reopen to finish saving' : !target.bytes ? 'No cached files' : partial ? 'Partial data retained' : due ? 'Review for updates' : 'Data retained'}</span><small>Last archive check<br/>{when(checked)}</small><button disabled={target.busy || working} onClick={e => open(e, target, 'refresh')}>Refresh data</button></div>
+            <div className="research-retention"><strong>{formatBytes(target.bytes)}</strong><span>Stored on this device</span><details><summary>Storage breakdown</summary><dl>{[['responses','Timeline products'],['assets','Frame pixels'],['comparisons','Detector products'],['exports','FITS & manifests']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{formatBytes(target.storage[key])}</dd></div>)}</dl></details></div>
+            <div className="research-freshness"><span className={`research-badge ${target.busy ? 'processing' : due || partial ? 'due' : ''}`}>{target.busy ? 'Processing' : target.tools?.detectors?.pending ? 'Reopen to finish saving' : hosted ? 'Server results' : !target.bytes ? 'No cached files' : partial ? 'Partial data retained' : due ? 'Review for updates' : 'Data retained'}</span><small>Last archive check<br/>{when(checked)}</small><button disabled={target.busy || working} onClick={e => open(e, target, 'refresh')}>Refresh data</button></div>
             <div className="research-row-actions"><div>{tools.map(([key, label]) => <ToolLink key={key} target={target} tool={key} label={label} />)}</div><button className="research-manage" disabled={target.busy || working} onClick={e => open(e, target, 'storage')}>Manage storage</button></div>
           </article>;
         })}</div>}
       </section>
-      <footer className="research-footer"><p><strong>Saved on this device.</strong> Saved results and history live on this device. Totals measure saved result payloads, excluding browser database overhead. The server uses a bounded temporary cache for processing.</p><p>Review weekly for archive updates. A reminder does not mean new observations are available. Clearing site data removes local history and results. Browser storage may be evicted unless persistent storage is granted.</p><button onClick={async () => { try { const kept=await persistResearch(); setNotice(kept ? "Persistent storage enabled for this browser. Clearing site data still removes saved research." : "This browser did not grant persistent storage. Download important exports for safekeeping."); await load(); } catch(e) { setError(e.message); } }}>{history.persistent ? "Persistent storage enabled" : "Protect local storage"}</button></footer>
+      <footer className="research-footer"><p><strong>Server research library.</strong> The server retains completed recipes and caches their data. Images and spectra load as you inspect them. FITS exports download on request. Storage totals here count older offline copies.</p><p>Review weekly for archive updates. A reminder does not mean new observations are available. Clearing site data removes this browser’s private library key. Browser storage may be evicted unless persistent storage is granted.</p><button onClick={async () => { try { const kept=await persistResearch(); setNotice(kept ? "Persistent storage enabled for this browser. Clearing site data still removes saved research." : "This browser did not grant persistent storage. Download important exports for safekeeping."); await load(); } catch(e) { setError(e.message); } }}>{history.persistent ? "Persistent storage enabled" : "Protect local storage"}</button></footer>
     </main>
     <dialog ref={modal} className="research-modal" aria-labelledby="research-dialog-title" onCancel={e => { if (working) e.preventDefault(); else setDialog(null); }}>
       {dialog && <><div className="research-modal-heading"><h2 id="research-dialog-title">{dialog.mode === 'refresh' ? 'Refresh from the archive' : 'Manage retained data'}</h2><button aria-label="Close dialog" disabled={working} onClick={() => setDialog(null)}>×</button></div><p className="research-dialog-target">{dialog.target.ra}°, {dialog.target.dec}° · {dialog.target.size}″</p>
-        {dialog.mode === 'refresh' ? <><p>Choose a tool to re-query the archive and rebuild its saved recipe. All eligible observations are processed. Existing local results stay available until their replacement is fully saved.</p><div className="research-refresh-tools">{tools.map(([key,label]) => <div key={key}><strong>{label}</strong><small>Checked {when(dialog.target.tools?.[key]?.checked_at)}</small><button disabled={working} onClick={() => act('refresh',key)}>Refresh {label}</button></div>)}</div><p className="research-muted">Processing may take several minutes. Scientific filters and quality masks still apply.</p></> : <><p><strong>{formatBytes(dialog.target.bytes)}</strong> stored for this field. Choose what to remove. Downloaded exports on your computer are unaffected.</p><div className="research-delete-option"><h3>Clear cached files</h3><p>Keep this target and its saved recipes. Delete its locally saved images, numerical results and exports; opening a tool will rebuild them.</p><button disabled={working || !dialog.target.bytes} onClick={() => act('clear')}>Clear {formatBytes(dialog.target.bytes)} of cache</button></div><div className="research-delete-option"><h3>Remove target and data</h3><p>Delete the history entry and all its retained files. This cannot be undone.</p><button className="danger" disabled={working} onClick={() => act('remove')}>Remove target and data</button></div></>}
+        {dialog.mode === 'refresh' ? <><p>Choose a tool to re-query the archive and rebuild its saved recipe. All eligible observations are processed. A refresh checks the archive again with the selected recipe.</p><div className="research-refresh-tools">{tools.map(([key,label]) => <div key={key}><strong>{label}</strong><small>Checked {when(dialog.target.tools?.[key]?.checked_at)}</small><button disabled={working} onClick={() => act('refresh',key)}>Refresh {label}</button></div>)}</div><p className="research-muted">Processing may take several minutes. Scientific filters and quality masks still apply.</p></> : <><p><strong>{formatBytes(dialog.target.bytes)}</strong> stored for this field. Choose what to remove. Downloaded exports on your computer are unaffected.</p><div className="research-delete-option"><h3>Clear cached files</h3><p>Keep this target and its saved recipes. Clear server products and offline copies for this target. Its local entry remains available for rebuilding.</p><button disabled={working || (!dialog.target.bytes && !Object.values(dialog.target.tools).some(t=>t.remote))} onClick={() => act('clear')}>Clear cached products</button></div><div className="research-delete-option"><h3>Remove target and data</h3><p>Delete the history entry and all its retained files. This cannot be undone.</p><button className="danger" disabled={working} onClick={() => act('remove')}>Remove target and data</button></div></>}
         {working && <p role="status">Working…</p>}{error && <p role="alert" className="research-error">{error}</p>}
       </>}
     </dialog>

@@ -29,7 +29,7 @@ function SpectrumRecovery({ epoch, index, sky, recipe, setDisplay }) {
   </div>;
 }
 
-export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, preview, display, setDisplay, failures = 0, previewSubset = false, onClearPin, onFieldCenter }) {
+export default function LiveSpectrum({ epoch, index, cellMessage, sky, recipe, pinned, preview, display, setDisplay, failures = 0, previewSubset = false, onClearPin, onFieldCenter }) {
   const spectrumRelease = epoch?.spectrum_release_summary?.data_release || epoch?.data_release;
   const svg = useRef(null), [active, setActive] = useState(null);
   const frequency = display.spectrumFrequency, subtractSky = display.spectrumLocalSky, completeOnly = !!display.spectrumComplete;
@@ -127,7 +127,7 @@ export default function LiveSpectrum({ epoch, index, sky, recipe, pinned, previe
         <text transform={`translate(18 ${(top + bottom) / 2}) rotate(-90)`} textAnchor="middle" fill="#e0e9f2" fontSize="13">Aperture flux density Fν (µJy)</text>
       </svg>
       {selected && <p className="spectral-point">{selected.release?.toUpperCase()} · D{selected.detector} · {number(selected.wavelength)} µm · {number(selected.flux)} ± {number(selected.error)} µJy · CBAND {number(selected.bandwidth)} µm · MJD {selected.mjd.toFixed(5)} UTC · {number(selected.aperture_coverage * 100)}% usable aperture area{selected.partial ? " · partial flux" : ""}</p>}
-      {!points.length && <div className="spectrum-empty">{recipe?.include_spectra === false ? 'Images-only result. Enable Precompute aperture spectra and rebuild to explore measurements.' : sky ? epoch?.spectra?.length ? 'No aperture measurements meet the selected pixel and background requirements at this position.' : 'No precomputed aperture samples in this result. Rebuild coadds; inspect input provenance if calibration is unavailable.' : 'Hover any detector or the RGB tile to explore. Click to pin a spectrum.'}</div>}
+      {!points.length && <div className="spectrum-empty">{cellMessage || (recipe?.include_spectra === false ? 'Images-only result. Enable Precompute aperture spectra and rebuild to explore measurements.' : sky ? epoch?.spectra?.length ? 'No aperture measurements meet the selected pixel and background requirements at this position.' : 'No precomputed aperture samples in this result. Rebuild coadds; inspect input provenance if calibration is unavailable.' : 'Hover any detector or the RGB tile to explore. Click to pin a spectrum.')}</div>}
     </div>
     <div className="spectrum-summary"><div className="spectrum-detectors">{DETECTOR_COLORS.map((c, i) => <span key={i} style={{ color: c }}>● D{i + 1}: {points.filter(p => p.detector === i + 1).length}</span>)}</div><strong>{peak ? `${availability.partial ? "Largest plotted Fν (partial apertures included)" : "Largest plotted Fν"}: ${number(peak.flux)} ± ${number(peak.error)} µJy at ${number(peak.wavelength)} µm (${number(frequencyTHz(peak.wavelength))} THz)` : 'No measured samples'}</strong></div>
     <p className="spectrum-method-summary">{subtractSky ? 'Local annulus subtracted' : 'Local sky retained'} · r = {recipe?.aperture_radius_arcsec ?? 12.4}″ · formal 1σ · native PSFs, no aperture correction</p>

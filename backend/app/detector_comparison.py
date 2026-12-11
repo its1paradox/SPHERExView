@@ -498,7 +498,8 @@ def save_epoch(path, epoch, products, wcs, recipe, provenance):
 
 def prefetch_downloads(images, recipe, downloader, cancelled):
     """At most four in-flight downloads; consume in deterministic input order."""
-    pool = ThreadPoolExecutor(max_workers=int(os.getenv("SPHEREX_FETCH_WORKERS", "4")), thread_name_prefix="comparison-fits")
+    workers = min(4, max(1, int(os.getenv("SPHEREX_COMPARISON_FETCH_WORKERS", os.getenv("SPHEREX_FETCH_WORKERS", "4")))))
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="comparison-fits")
     queue, remaining = deque(), iter(images)
     def fill():
         if cancelled.is_set():
@@ -615,7 +616,14 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
         save_epoch(output_dir / f"epoch-{k}.fits", metadata_epoch, products, wcs, recipe, epoch_inputs)
         if recipe.include_spectra:
             spectrum.save_spectra(output_dir / f"spectrum-{k}.fits", spectral_samples, wcs, recipe, epoch, epoch_inputs)
-        epoch["spectra"] = [{**{key: value for key, value in s.items() if key != "arrays"}, "maps": encode_maps(s["arrays"])} for s in spectral_samples]
+        # A retained job serves selected cells directly from the FITS written above.
+        deferred = bool(research.view.get())
+        epoch["spectra"] = [{key: value for key, value in s.items() if key != "arrays"} for s in spectral_samples]
+        if deferred:
+            epoch["spectra_deferred"] = bool(spectral_samples)
+        else:
+            for meta, sample in zip(epoch["spectra"], spectral_samples):
+                meta["maps"] = encode_maps(sample["arrays"])
         epochs.append(epoch)
         research.maintain_outputs(research.workspace())
     if cancelled.is_set():

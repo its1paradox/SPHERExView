@@ -22,7 +22,12 @@ export function percentileLimits(sorted, loPct, hiPct) {
 }
 
 export function sortPixels(data) {
-  return Float32Array.from(data).sort();
+  const sorted = Float32Array.from(data).sort();
+  // Missing pixels stay in the image. Only finite samples set the display stretch.
+  let start = 0, end = sorted.length;
+  while (start < end && !Number.isFinite(sorted[start])) start++;
+  while (end > start && !Number.isFinite(sorted[end - 1])) end--;
+  return sorted.subarray(start, end);
 }
 
 // IRAF/astropy-style zscale: fit a line to the sorted pixel values with

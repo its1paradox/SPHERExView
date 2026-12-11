@@ -95,7 +95,7 @@ def get_epochs(ra: float, dec: float, band: int) -> List[dict]:
 
 def _epoch_cache_path(ra, dec, size_arcsec, band, epoch):
     size_px = arcsec_to_px(size_arcsec)
-    key = hashlib.md5(f"byw|{ra:.5f}|{dec:.5f}|{size_px}|{band}|{epoch}".encode()).hexdigest()
+    key = hashlib.sha256(f"byw|{float(ra)!r}|{float(dec)!r}|{size_px}|{band}|{epoch}".encode()).hexdigest()
     return os.path.join(research.cache_dir(CACHE_DIR), f"{key}.fits")
 
 
@@ -105,8 +105,7 @@ def download_epoch_cutout(
 ) -> str:
     """Download one time-resolved epoch cutout FITS (cached). Returns path."""
     size_px = arcsec_to_px(size_arcsec)
-    key = hashlib.md5(f"byw|{ra:.5f}|{dec:.5f}|{size_px}|{band}|{epoch}".encode()).hexdigest()
-    path = os.path.join(research.cache_dir(CACHE_DIR), f"{key}.fits")
+    path = _epoch_cache_path(ra, dec, size_arcsec, band, epoch)
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
 

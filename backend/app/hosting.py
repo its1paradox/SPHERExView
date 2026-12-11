@@ -17,6 +17,7 @@ _slot = threading.BoundedSemaphore(1)
 MAX_FIELD_ARCSEC = 500
 HEAVY_PATHS = frozenset({"/api/cutouts", "/api/epoch-stack", "/api/coadd",
                          "/api/epoch-coadds", "/api/wise-stack", "/api/spectra/submit"})
+CACHED_PATHS = HEAVY_PATHS - {"/api/spectra/submit"}
 
 
 def enabled():
@@ -83,6 +84,11 @@ class PublicAdmissionMiddleware:
             return
         try:
             validate_query(QueryParams(scope.get("query_string", b"")))
+            headers = dict(scope.get('headers', []))
+            if path in CACHED_PATHS and headers.get(b'x-research-target') and headers.get(b'x-research-view'):
+                # The research middleware validates the owner. The endpoint
+                # acquires the processing slot only after an exact cache miss.
+                return await self.app(scope, receive, send)
             lease = acquire()
         except HTTPException as exc:
             await JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
