@@ -1,3 +1,4 @@
+import { useSpectrumCell } from '../lib/spectrumCell.js';
 import { fetchApi } from '../lib/api';
 import { beginResearch, saveResearchView } from '../lib/research.js';
 import ReleaseSelect from './ReleaseSelect.jsx';
@@ -326,7 +327,8 @@ export default function DetectorComparison() {
   const modeSwitch = <div className="view-switch" role="group" aria-label="Comparison display">{[['gray', 'Grayscale'], ['color', 'Color comparison'], ['wavelength', 'Wavelength color']].map(([mode, label]) => <button key={mode} aria-pressed={display.mode === mode} onClick={() => show('mode', mode)}>{label}</button>)}</div>;
   const openExpanded = (detector, opener) => { expandOpener.current = opener; setSelected(detector); setPlaying(false); setHover(null); setExpanded(true); };
   const tileView = (tile, expandedTile = false) => <Tile key={tile.detector} {...{ tile, result, display, setDisplay, limits, pin, setPin, hover, setHover, selected, setSelected }} values={tile.detector === 7 ? rgb.brightness : layers[epoch]?.[tile.detector - 1]} color={tile.detector === 7 ? null : colorFrames[epoch]?.[tile.detector - 1]} rgb={tile.detector === 7 ? rgb : null} colorWhite={tile.detector === 7 ? rgbWhite : colorWhite} referenceAvailable={referenceAvailable} onExpand={openExpanded} expanded={expandedTile} />;
-  const spectrumView = result && <LiveSpectrum display={display} setDisplay={setDisplay} epoch={currentEpoch} index={pixelIndex} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
+  const cell = useSpectrumCell(resultJobId, currentEpoch, currentEpoch?.spectra_deferred && workspaceLayout === 'images' ? null : pixelIndex);
+  const spectrumView = result && <LiveSpectrum display={display} setDisplay={setDisplay} epoch={cell.epoch} index={cell.index} cellMessage={cell.message} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
 
   const exportFigure = () => {
     const canvas = document.createElement('canvas'); canvas.width = 2400; canvas.height = 1590;

@@ -1,9 +1,11 @@
-// Durable research belongs to this device. The server only lends working storage.
+// The browser keeps view state and can still reopen older offline snapshots.
 const KEY = 'spherex.transfer.key.v2';
 const DB = 'spherex-research-v2';
 let database;
 let activeTarget = null;
+let historyRestore;
 const jobs = new Map();
+const refreshed = new Set();
 const refreshTool=typeof window==='undefined'?null:new URLSearchParams(window.location.hash.slice(1)).get('refresh');
 const randomId=()=>Array.from(window.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
 const request = r => new Promise((resolve, reject) => { r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
@@ -62,8 +64,9 @@ export function toolProgress(tool = {}, now = Date.now()) {
   if (entries.some(a => ACTIVE_PHASES.has(a.phase))) return {phase:'paused',label:'Progress not updated',message:'Open the tool tab to check progress or resume. Keep it open while processing.'};
   const failed = entries.find(a => a.phase === 'error' || a.phase === 'cancelled');
   if (failed) return {...failed,label:failed.phase === 'error' ? 'Needs attention' : 'Cancelled'};
+  if (tool.status === 'expired') return {phase:'idle',label:'Recipe retained',message:'Cached product expired. Open to rebuild.'};
   if (tool.status === 'incomplete' || entries.some(a => a.phase === 'incomplete')) return {phase:'incomplete',label:'Partial results saved',message:'Some observations were unavailable or excluded. Review processing details.'};
-  if (tool.status === 'saved') return {phase:'ready',label:'Results ready',message:'Saved on this device · Open to view'};
+  if (tool.status === 'saved') return {phase:'ready',label:'Results ready',message:tool.remote?'Retained on server · Open to view':'Saved on this device · Open to view'};
   if (tool.pending) return {phase:'paused',label:'Reopen to resume',message:'Processing or saving has not finished.'};
   return {phase:'idle',label:'Not yet run',message:'Opens in a new tab'};
 }
@@ -96,6 +99,13 @@ async function ensureTarget(value) {
   if (![spec.ra,spec.dec,spec.size].every(Number.isFinite) || spec.ra<0 || spec.ra>=360 || spec.dec< -90 || spec.dec>90 || spec.size<=0) throw new Error('Invalid sky coordinates or field width.');
   // Exact scientific coordinates and field/release, no rounding.
   const specKey=JSON.stringify(spec);
+  if (!historyRestore && window.localStorage.getItem(KEY)) {
+    historyRestore = (async()=>{
+      const count = await transaction(['targets'],'readonly',tx=>request(tx.objectStore('targets').count()));
+      if (!count) await researchRequest();
+    })();
+  }
+  if (historyRestore) await historyRestore;
   return transaction(['targets'],'readwrite',async tx=> {
     const store=tx.objectStore('targets');
     const row=await request(store.index('spec').get(specKey)) || {id:randomId(),specKey,...spec,created_at:Date.now()/1000,revision:0,tools:{}};
@@ -113,6 +123,35 @@ export async function saveResearchView(value,tool,hash) {
 export async function researchRequest(path='',options={}) {
   if (!path && options.method==='POST') return ensureTarget(JSON.parse(options.body));
   if (!path) {
+    // Restore recipe history even when the local IndexedDB catalogue is gone.
+    // The existing private key is also used to authorize the actual products.
+    const key = window.localStorage.getItem(KEY);
+    if (key && options.sync !== false) {
+      let remote;
+      try {
+        const response = await fetch('/api/research/history', {headers:{'X-Research-Key':key}});
+        if (response.ok) remote = (await response.json()).targets;
+      } catch { /* Offline sessions can still open local snapshots. */ }
+      if (Array.isArray(remote)) await transaction(['targets'],'readwrite',async tx=>{
+        const store=tx.objectStore('targets');
+        for(const row of remote) {
+          const specKey=JSON.stringify(targetSpec(row));
+          const local=await request(store.index('spec').get(specKey));
+          if(!local) store.put({...row,specKey,created_at:row.visited_at,revision:0});
+          else if(local.id===row.id) {
+            for(const [name,state] of Object.entries(row.tools)) {
+              const prior=local.tools[name];
+              if (!prior || (state.checked_at > (prior.checked_at || 0) && !prior.pending))
+                local.tools[name]={...prior,...state,hash:prior?.hash || state.hash};
+              else if(prior.remote && state.status==='expired' && !prior.pending)
+                prior.status='expired';
+              local.tools[name].recipes = state.recipes;
+            }
+            store.put(local);
+          }
+        }
+      });
+    }
     const rows=await all('targets'), results=await all('results'), assets=await all('sizes');
     const published=new Set(results.map(r=>r.snapshot));
     const abandoned=assets.filter(a=>!published.has(a.snapshot) && Date.now()-a.staged>86400000);
@@ -131,17 +170,24 @@ export async function researchRequest(path='',options={}) {
     const tool=new URLSearchParams(action.split('?')[1]).get('tool');
     return changeTarget(id,t=>{t.tools[tool]={...t.tools[tool],refresh_at:Date.now()/1000,status:'refresh requested'};});
   }
-  if(options.method==='DELETE') return transaction(['targets','results','assets','sizes'],'readwrite',async tx=> {
+  if(options.method==='DELETE') {
+    const row=await get('targets',id);
+    if(Object.values(row?.tools || {}).some(t=>t.remote)) {
+      const response=await fetch('/api/research/history/'+id+(action==='cache'?'?keep_history=true':''),{method:'DELETE',headers:{'X-Research-Key':browserKey()}});
+      if(!response.ok) throw new Error('Server storage could not be cleared. Retry when the target is idle.');
+    }
+    return transaction(['targets','results','assets','sizes'],'readwrite',async tx=> {
     const targetStore=tx.objectStore('targets'), row=await request(targetStore.get(id));
     let freed_bytes=0;
     for (const name of ['results','sizes']) {
       const store=tx.objectStore(name), rows=await request(store.index('target').getAll(id));
       for(const r of rows) {if(name==='sizes' && r.kind!=='result')freed_bytes+=r.bytes; if(name==='results')freed_bytes+=r.bytes;store.delete(r.key);if(name==='sizes')tx.objectStore('assets').delete(r.key);}
     }
-    if(row && action==='cache') {row.revision++;for(const t of Object.values(row.tools)) {t.status='cache cleared'; t.checked_at=null;t.pending=null;t.activity={};} targetStore.put(row);}
+    if(row && action==='cache') {row.revision++;for(const t of Object.values(row.tools)) {t.status=t.remote?'expired':'cache cleared';t.pending=null;t.activity={};} targetStore.put(row);}
     else targetStore.delete(id);
     return {freed_bytes};
   });
+  }
   throw new Error('Unknown local library operation.');
 }
 export async function persistResearch() { return await window.navigator.storage?.persist?.() || false; }
@@ -222,12 +268,18 @@ export async function localResearchFetch(url,options,network) {
   if(!target)return network(url,options);
   const headers=new Headers(options?.headers); headers.set('X-Research-Key',browserKey());headers.set('X-Research-Target',target.id);
   const scoped={...options,headers};
+  if (/^\/api\/detector-comparison\/[a-f0-9]+\/spectra\/\d+\/cell\/\d+$/.test(parsed.pathname)) return network(url,scoped);
   const tool=parsed.pathname.startsWith('/api/detector-comparison')?'detectors':'timeline';
   const key=`${target.id}|${recipe ? recipeKey(recipe) : canonical(url)}`;
+  if(recipe || science || parsed.pathname.endsWith('/result')) {
+    headers.set('X-Research-View',JSON.stringify({...targetSpec(target),hash:target.tools[tool]?.hash || ''}));
+    if(options?.cache==='reload' || (refreshTool===tool && !refreshed.has(key))) headers.set('X-Research-Refresh','1');
+  }
   const prior=await get('results',key);
   const pendingRecipe=recipe && target.tools.detectors?.pending;
   const newerJob=pendingRecipe?.key===key && pendingRecipe.started>(prior?.created || 0);
-  if(prior && !newerJob && (!(refreshTool===tool || options?.cache==='reload') || prior.created>=(target.tools[tool]?.refresh_at || 0))) {
+  const superseded = prior && target.tools[tool]?.serverRecipes?.[key] >= prior.created;
+  if(prior && !superseded && !newerJob && (!(refreshTool===tool || options?.cache==='reload') || prior.created>=(target.tools[tool]?.refresh_at || 0))) {
     if(recipe)return Response.json({job_id:prior.jobId,status:'saved'});
     return responseOf(prior);
   }
@@ -276,7 +328,7 @@ export async function localResearchFetch(url,options,network) {
     if(recipe) {
       const data=await response.clone().json(); jobs.set(data.job_id,{key,target,activityId});
       await changeTarget(target.id,t=>{t.tools.detectors={...t.tools.detectors,pending:{jobId:data.job_id,key,activityId,started:Date.now()/1000}};});
-      await report({phase:'queued',message:'Comparison queued',done:0,total:0});
+      await report({phase:data.status==='complete'?'ready':'queued',message:data.status==='complete'?'Opening retained comparison':'Comparison queued',done:0,total:0});
     } else if(isStatus) {
       const state=await response.clone().json();
       await report({phase:state.status==='complete'?'saving':state.status==='error'?'error':state.status==='cancelled'?'cancelled':state.status==='queued'?'queued':'running',message:state.status==='complete'?'Processing complete; downloading and saving results':state.message || 'Processing observations',done:state.status==='complete'?0:state.done || 0,total:state.status==='complete'?0:state.total || 0});
@@ -286,10 +338,24 @@ export async function localResearchFetch(url,options,network) {
         const spec=targetSpec(data.recipe);
         if(Object.keys(spec).some(k=>spec[k]!==target[k]))throw new Error('The saved result does not match this target or recipe.');
       }
-      await saveResult(activityTarget,tool,isResult?(job?.key || `${target.id}|${recipeKey(data.recipe)}`):key,response,network,scoped,isResult?{jobId,url}:{},activityId,data);
       const incomplete=data.n_exposures_skipped || (data.n_selected!=null && (data.inputs || []).filter(i=>i.status==='accepted').length<data.n_selected);
-      await report({phase:incomplete?'incomplete':'ready',message:'Results saved on this device',done:0,total:0});
+      const remote=response.headers.get('X-Research-Storage')==='server';
+      if(remote) {
+        const checked=Number(response.headers.get('X-Research-Checked')) || Date.now()/1000;
+        const completedKey=isResult?(job?.key || `${target.id}|${recipeKey(data.recipe)}`):key;
+        await changeTarget(activityTarget.id,t=>{
+          if(t.revision!==activityTarget.revision || t.tools[tool]?.refresh_at!==activityTarget.tools[tool]?.refresh_at) return;
+          const previous=t.tools[tool];
+          t.tools[tool]={...previous,remote:true,pending:null,status:incomplete?'incomplete':'saved',
+            checked_at:checked,serverRecipes:{...previous?.serverRecipes,[completedKey]:Date.now()/1000}};
+        });
+        refreshed.add(key);
+      } else {
+        await saveResult(activityTarget,tool,isResult?(job?.key || `${target.id}|${recipeKey(data.recipe)}`):key,response,network,scoped,isResult?{jobId,url}:{},activityId,data);
+      }
+      await report({phase:incomplete?'incomplete':'ready',message:remote?'Results retained on server':'Results saved on this device',done:0,total:0});
     }
+    if(recipe && headers.has('X-Research-Refresh')) refreshed.add(key);
     return response;
   } catch(e) {
     await report({phase:e.name==='AbortError'?'cancelled':'error',message:e.message,done:0,total:0}).catch(()=>{});

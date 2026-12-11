@@ -1,8 +1,4 @@
-"""Bounded shared source cache and short-lived result handoff, never user history.
-
-Single-process service: files in use are pinned; only idle files are evicted.
-The browser is the durable owner of results. Scientific input selection is unchanged.
-"""
+"""Bounded source and product storage with a persistent owner-scoped recipe index."""
 from contextvars import ContextVar, copy_context
 from contextlib import contextmanager
 from functools import wraps
@@ -19,14 +15,24 @@ import uuid
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
+from . import library
+from . import hosting
 
 router = APIRouter(prefix="/api/research", tags=["temporary result transfer"])
 current = ContextVar("research", default=None)
+view = ContextVar("library_view", default=None)
+refresh = ContextVar("library_refresh", default=False)
 _pins = ContextVar("source_pins", default=None)
 lock = threading.RLock()
 active = {}
 _pinned = {}
 _download_locks = {}
+# Single-process accounting. Every writer reserves before writing under lock.
+# Failed writes can only underestimate the remaining space until the next scan.
+_source_budget_key = None
+_source_remaining = 0
+_output_budget_key = None
+_output_remaining = 0
 
 class CacheCapacityError(HTTPException):
     def __init__(self):
@@ -49,6 +55,7 @@ def files(folder):
     return result
 
 def _trim_sources(required=0):
+    global _source_budget_key, _source_remaining
     entries = files(root() / 'sources')
     total = sum(s.st_size for _, s in entries)
     for path, stat in sorted(entries, key=lambda item: item[1].st_mtime):
@@ -61,12 +68,17 @@ def _trim_sources(required=0):
         total -= stat.st_size
     if total + required > budget('source'):
         raise CacheCapacityError()
+    _source_budget_key = (root(), budget('source'))
+    _source_remaining = budget('source') - total
 
 def reserve_source(count):
+    global _source_remaining
     with lock:
-        _trim_sources(count)
+        if _source_budget_key != (root(), budget('source')) or count > _source_remaining:
+            _trim_sources(count)
         if shutil.disk_usage(root()).free < count + float(os.getenv('SPHEREX_MIN_FREE_GB', '3')) * 1024**3:
             raise CacheCapacityError()
+        _source_remaining -= count
 
 def pin(path):
     group = _pins.get()
@@ -114,7 +126,6 @@ def source_download(path_for):
                     result = function(*args, **kwargs)
                     with lock:
                         os.utime(result, None)
-                        _trim_sources()
                     return result
             finally:
                 with lock:
@@ -145,6 +156,29 @@ def asset_url(name):
     ctx = current.get()
     return f"/api/research/{ctx.name if ctx else 'public'}/files/{name}"
 
+
+def store_pixels(frame):
+    """Keep the original encoded bands together under an immutable content address."""
+    global _output_remaining
+    data = {k: frame.pop(k) for k in ('data_b64', 'data2_b64') if k in frame}
+    encoded = json.dumps(data).encode('ascii')
+    name = f"timeline-{hashlib.sha256(encoded).hexdigest()}.json"
+    destination = assets_dir(None) / name
+    with lock:
+        if not destination.exists():
+            if _output_budget_key != (root(), budget('result')) or len(encoded) > _output_remaining:
+                maintain_outputs(workspace(), len(encoded))
+            from .batching import check_space
+            check_space(destination.parent, len(encoded))
+            temporary = destination.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+            try:
+                temporary.write_bytes(encoded)
+                temporary.replace(destination)
+                _output_remaining -= len(encoded)
+            finally:
+                temporary.unlink(missing_ok=True)
+    frame['data_url'] = asset_url(name)
+
 def owner(key):
     if not key or not re.fullmatch(r'[0-9a-f]{64}', key):
         raise HTTPException(401, 'Temporary transfer key required.')
@@ -159,7 +193,8 @@ def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
-        tmp.write_text(json.dumps(value, allow_nan=False, separators=(',', ':')), encoding='utf8')
+        with tmp.open('w', encoding='utf8') as output:
+            json.dump(value, output, allow_nan=False, separators=(',', ':'))
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -176,6 +211,7 @@ def release(path):
 
 def maintain_outputs(required_path=None, required_bytes=0):
     """LRU plus TTL; whole handoffs are evicted, never pieces of an active job."""
+    global _output_budget_key, _output_remaining
     with lock:
         folder = root() / 'outputs'
         entries = []
@@ -193,6 +229,8 @@ def maintain_outputs(required_path=None, required_bytes=0):
             path.resolve().relative_to(folder.resolve())
             shutil.rmtree(path)
             total -= size
+        _output_budget_key = (root(), budget('result'))
+        _output_remaining = max(0, budget('result') - total)
         if required_path and total + required_bytes > budget('result'):
             raise CacheCapacityError()
         # Remove empty namespace directories so user count cannot accumulate them.
@@ -200,21 +238,50 @@ def maintain_outputs(required_path=None, required_bytes=0):
             if path.is_dir() and not any(path.iterdir()): path.rmdir()
 
 def cached(function):
-    # Name retained for endpoint decorators: responses are now cached ONLY locally.
     @wraps(function)
     def run(*args, **kwargs):
         path = workspace()
         hold(path)
+        lease = None
         try:
-            with source_scope(): result = function(*args, **kwargs)
+            retained = view.get()
+            if retained:
+                key = library.recipe_key(function.__name__, [args, kwargs])
+                previous = library.lookup(path, 'timeline', key)
+                if previous and not refresh.get():
+                    saved = path/'responses'/(previous['product']+'.json')
+                    if saved.is_file():
+                        return retained_response(saved, previous['checked'])
+            lease = hosting.acquire() if retained else None
+            with source_scope():
+                result = function(*args, **kwargs)
+            if retained:
+                product = uuid.uuid4().hex
+                saved = path/'responses'/(product+'.json')
+                try:
+                    write_json(saved, result)
+                    maintain_outputs(path)
+                    checked = library.publish(path, 'timeline', key, product, retained,
+                                              result.get('n_exposures_skipped', 0))
+                except BaseException:
+                    saved.unlink(missing_ok=True)
+                    raise
+                return retained_response(saved, checked)
             if path.exists():
                 os.utime(path, None)
                 maintain_outputs(path)
             return result
         finally:
+            if lease:
+                lease.release()
             release(path)
     run.__signature__ = inspect.signature(function, eval_str=True)
     return run
+
+
+def retained_response(path, checked):
+    return FileResponse(path, media_type='application/json',
+                        headers={'X-Research-Storage': 'server', 'X-Research-Checked': str(checked)})
 
 def file_cache(maxsize):
     def decorate(function):
@@ -243,6 +310,24 @@ def map_context(pool, function, items):
         return context.run(function, item)
     return pool.map(run, [(copy_context(), item) for item in items])
 
+
+@router.get('/history')
+def history(x_research_key: str = Header(default='')):
+    return {'targets': library.history(owner(x_research_key))}
+
+
+@router.delete('/history/{target}')
+def clear_server_target(target: str, keep_history: bool = False, x_research_key: str = Header(default='')):
+    path = target_path(owner(x_research_key), target)
+    with lock:
+        if active.get(str(path)):
+            raise HTTPException(409, 'Wait for this target to finish processing.')
+        if path.exists():
+            shutil.rmtree(path)
+        if not keep_history:
+            library.forget(path)
+    return {'cleared': True}
+
 @router.get('/{target}/files/{name}')
 def pixels(target: str, name: str, x_research_key: str = Header(default='')):
     if not re.fullmatch(r'timeline-[0-9a-f]{64}\.json', name): raise HTTPException(404)
@@ -253,18 +338,25 @@ def pixels(target: str, name: str, x_research_key: str = Header(default='')):
 class ResearchMiddleware:
     def __init__(self, app): self.app = app
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http': return await self.app(scope, receive, send)
+        if scope['type'] != 'http' or not scope['path'].startswith('/api/'): return await self.app(scope, receive, send)
         headers = dict(scope.get('headers', []))
         target = headers.get(b'x-research-target', b'').decode()
         try:
             path = target_path(owner(headers.get(b'x-research-key', b'').decode()), target) if target else root() / 'outputs/public/public'
+            field_view = None
+            if target and b'x-research-view' in headers:
+                try:
+                    field_view = library.FieldView.model_validate_json(headers[b'x-research-view'])
+                except ValueError:
+                    raise HTTPException(422, 'Invalid saved field metadata.')
             with lock:
                 hold(path)
                 if path.exists(): os.utime(path, None)
-                maintain_outputs()
         except HTTPException as exc:
             return await JSONResponse({'detail': exc.detail}, status_code=exc.status_code)(scope, receive, send)
         token = current.set(path if target else None)
+        view_token = view.set(field_view)
+        refresh_token = refresh.set(headers.get(b'x-research-refresh') == b'1')
         async def private_send(message):
             if message['type'] == 'http.response.start':
                 message['headers'] = [(k,v) for k,v in message.get('headers',[]) if k.lower() != b'cache-control'] + [(b'cache-control',b'private, no-store')]
@@ -273,8 +365,9 @@ class ResearchMiddleware:
             await self.app(scope, receive, private_send)
         finally:
             current.reset(token)
+            view.reset(view_token)
+            refresh.reset(refresh_token)
             release(path)
-            maintain_outputs()
 
 
 def maintenance(startup=False):
@@ -314,4 +407,12 @@ def maintenance(startup=False):
             if '.tmp.' in path.name and (startup or time.time() - stat.st_mtime > 86400):
                 path.unlink(missing_ok=True)
         _trim_sources()
+        # A refresh publishes a new immutable response. Wait until all readers of
+        # this target have finished before removing a superseded response.
+        for folder in (root() / 'outputs').glob('*/*/responses'):
+            if not active.get(str(folder.parent)):
+                retained = library.current_responses(folder.parent)
+                for response in folder.glob('*.json'):
+                    if response.stem not in retained:
+                        response.unlink(missing_ok=True)
         maintain_outputs()

@@ -109,8 +109,9 @@ export default function FrameViewer({
   const limits = useMemo(() => {
     if (frames.length === 0) return [];
     if (render.mode === 'atb') {
+      const first = pixels.get(frames[0]);
       const ref = astroToolboxLimits(
-        frames[0].sorted2 || frames[0].sorted,
+        first.sorted2 || first.sorted || [],
         render.brightness,
         render.contrast,
       );

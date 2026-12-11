@@ -15,6 +15,31 @@ const url='/api/epoch-stack?ra=10&dec=-5&radius_arcsec=120&release=all';
 const payload={count:2,n_attempted:2,cutouts:[0,1].map(i=>({id:`f${i}`,data_url:`/api/research/target/files/frame-${i}.json`}))};
 const network=async path=>Response.json(path===url?payload:{data_b64:'AAAAAA=='});
 
+test('server history restores a field and its current archive check without saving science blobs',async()=>{
+ const app=await setup(), originalFetch=globalThis.fetch;
+ try {
+  const {lib}=app, key=lib.browserKey(), id='b'.repeat(32), checked=1765000000;
+  const state={hash:'#ra=10&dec=-5&size=240',status:'saved',remote:true,checked_at:checked};
+  globalThis.fetch=async(path,options)=>{
+    assert.equal(path,'/api/research/history');
+    assert.equal(new Headers(options.headers).get('X-Research-Key'),key);
+    return Response.json({targets:[{...spec,id,visited_at:checked,tools:{timeline:state}}]});
+  };
+  assert.equal((await lib.beginResearch(spec)).id,id);
+  const transfers=[];
+  const server=async(path,options)=>{
+    transfers.push(path);
+    assert.equal(options.headers.get('X-Research-Target'),id);
+    return Response.json(payload,{headers:{'X-Research-Storage':'server','X-Research-Checked':String(checked)}});
+  };
+  assert.deepEqual(await(await lib.localResearchFetch(url,{},server)).json(),payload);
+  assert.deepEqual(transfers,[url]);
+  const summary=await lib.researchRequest();
+  assert.equal(summary.targets[0].tools.timeline.checked_at,checked);
+  assert.equal(summary.bytes,0);
+ } finally {globalThis.fetch=originalFetch;app.close();}
+});
+
 test('history and every raw pixel survive reopening without server access; byte accounting is exact',async()=>{
  const app=await setup();try{
  const {lib}=app;const target=await lib.beginResearch(spec);
@@ -78,7 +103,7 @@ test('dashboard uses local history and labels device storage and deletion clearl
  const button=text=>[...w.document.querySelectorAll('button')].find(b=>b.textContent===text);
  button('Refresh data').click();await wait(()=>w.document.querySelector('dialog[open]'));assert.equal(w.document.querySelectorAll('.research-refresh-tools button').length,2);
  w.document.querySelector('[aria-label="Close dialog"]').click();await wait(()=>!w.document.querySelector('dialog[open]'));button('Manage storage').click();await wait(()=>w.document.querySelector('dialog[open]'));
- [...w.document.querySelectorAll('button')].find(b=>/^Clear .* of cache$/.test(b.textContent)).click();await wait(()=>w.document.querySelector('.research-retention > strong')?.textContent==='0 B'&&!w.document.querySelector('dialog[open]'));
+ button('Clear cached products').click();await wait(()=>w.document.querySelector('.research-retention > strong')?.textContent==='0 B'&&!w.document.querySelector('dialog[open]'));
  assert.ok(w.document.querySelector('.research-row'));button('Manage storage').click();await wait(()=>w.document.querySelector('dialog[open]'));button('Remove target and data').click();await wait(()=>w.document.querySelector('.research-empty'));
  }finally{app.close();}
 });

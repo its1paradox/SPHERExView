@@ -20,8 +20,6 @@ from contextlib import asynccontextmanager
 import hashlib
 import logging
 import os
-import json
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Literal
 
@@ -198,21 +196,7 @@ def _build_stack(
                     omissions.append(res["failure"])
                     skipped += 1
                 else:
-                    payload = {"data_b64": res.pop("data_b64")}
-                    encoded = json.dumps(payload)
-                    name = f"timeline-{hashlib.sha256(encoded.encode()).hexdigest()}.json"
-                    destination = str(research.assets_dir(STATIC_DIR) / name)
-                    if not os.path.exists(destination):
-                        research.maintain_outputs(research.workspace(), len(encoded.encode()))
-                        temporary = destination + f".{uuid.uuid4().hex}.tmp"
-                        try:
-                            with open(temporary, "w") as output:
-                                output.write(encoded)
-                            os.replace(temporary, destination)
-                        finally:
-                            if os.path.exists(temporary):
-                                os.unlink(temporary)
-                    res["data_url"] = research.asset_url(name)
+                    research.store_pixels(res)
                     cutouts.append(res)
 
     cutouts.sort(key=lambda c: (c["metadata"].get("mjd_mid") is None, c["metadata"].get("mjd_mid") or 0))
@@ -350,6 +334,8 @@ def get_wise_stack(
         }
         if data2 is not None:
             frame["data2_b64"] = imaging.array_to_b64(data2)
+        if research.view.get():
+            research.store_pixels(frame)
         return frame
 
     with ThreadPoolExecutor(max_workers=int(os.getenv("SPHEREX_FETCH_WORKERS", "8"))) as pool:
@@ -365,6 +351,7 @@ def get_wise_stack(
         "band": "W1+W2" if two_band else band.upper(),
         "gaia": bool(gaia_sources),
         "count": len(frames),
+        "n_exposures_skipped": len(epochs) - len(frames),
         "frames": frames,
     }
 

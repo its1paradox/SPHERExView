@@ -12,6 +12,10 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
+    environment:
+      SPHEREX_COMPARISON_FETCH_WORKERS: "4"
+      SPHEREX_RESULT_CACHE_BYTES: "8589934592"
+      SPHEREX_RESULT_TTL_SECONDS: "2592000"
     tmpfs:
       - /tmp:size=256m,mode=1777
     volumes:

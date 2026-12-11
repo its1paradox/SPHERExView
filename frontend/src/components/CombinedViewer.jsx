@@ -147,13 +147,14 @@ export default function CombinedViewer({
     [spherexFrames],
   );
 
-  const pixels = useFramePixels([frames[Math.min(index, frames.length - 1)]?.f, frames[Math.min(referenceIndex, frames.length - 1)]?.f]);
+  const pixels = useFramePixels([frames[Math.min(index, frames.length - 1)]?.f, frames[Math.min(referenceIndex, frames.length - 1)]?.f, wiseFrames[0]]);
 
   // Contrast limits per mission (same algorithms as the panels above).
   const limits = useMemo(() => {
-    const wiseRef = wiseFrames.length
+    const first = pixels.get(wiseFrames[0]);
+    const wiseRef = first
       ? astroToolboxLimits(
-          wiseFrames[0].sorted2 || wiseFrames[0].sorted,
+          first.sorted2 || first.sorted || [],
           view.wiseBrightness,
           view.wiseContrast,
         )

@@ -41,9 +41,10 @@ async function useRwAurVisit(saved) {
   });
 }
 
-for (const scenario of ['match', 'RW Aur', 'different recipe', 'missing result']) test(`saved comparison: ${scenario}`, async () => {
+for (const scenario of ['match', 'RW Aur', 'RW Aur server', 'different recipe', 'missing result']) test(`saved comparison: ${scenario}`, async () => {
   const bundle = await build({ entryPoints: ['src/compare.jsx'], bundle: true, format: 'iife', jsx: 'automatic', write: false, loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' } });
-  const position = scenario === 'RW Aur' ? 'ra=76.9560675&dec=30.4013261&size=400&epoch=0&pinra=76.9560675&pindec=30.4013261' : 'ra=10&dec=-5&epoch=1&pinra=10&pindec=-5';
+  const rwAur = scenario.startsWith('RW Aur');
+  const position = rwAur ? 'ra=76.9560675&dec=30.4013261&size=400&epoch=0&pinra=76.9560675&pindec=30.4013261' : 'ra=10&dec=-5&epoch=1&pinra=10&pindec=-5';
   const hash = `#${position}&result=${'a'.repeat(32)}`;
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `http://localhost/compare.html${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, requests = [];
@@ -54,12 +55,24 @@ for (const scenario of ['match', 'RW Aur', 'different recipe', 'missing result']
     const saved = structuredClone(fixture);
     saved.recipe = recipeFromForm(readState(hash).form);
     if (scenario === 'different recipe') saved.recipe.ra = 30;
-    if (scenario === 'RW Aur') await useRwAurVisit(saved);
+    if (rwAur) await useRwAurVisit(saved);
+    if (scenario === 'RW Aur server') {
+      const epoch = saved.epochs[0], samples = epoch.spectra;
+      if (url.endsWith('/spectra/0/cell/0')) {
+        const maps = Object.fromEntries(Object.keys(samples[0].maps).map(key=>[key,{dtype:'<f4',
+          data_b64:Buffer.concat(samples.map(s=>Buffer.from(s.maps[key].data_b64,'base64'))).toString('base64')}]));
+        return Response.json({index:0,count:samples.length,maps});
+      }
+      assert.ok(url.endsWith('/result'));
+      epoch.spectra = samples.map(({maps,...meta})=>meta);
+      epoch.spectra_deferred = true;
+      return Response.json(saved,{headers:{'X-Research-Storage':'server'}});
+    }
     return Response.json(scenario === 'missing result' ? {detail:'Result no longer exists'} : saved, {status:scenario === 'missing result'?404:200});
   };
   try {
     vm.runInContext(bundle.outputFiles[0].text, dom.getInternalVMContext());
-    if (scenario === 'RW Aur') {
+    if (rwAur) {
       await settle(() => w.document.querySelector('.spectrum-recovery'));
       const recovery = w.document.querySelector('.spectrum-recovery');
       const buttons = [...recovery.querySelectorAll('button')];
@@ -100,6 +113,7 @@ for (const scenario of ['match', 'RW Aur', 'different recipe', 'missing result']
       await settle(() => !w.document.querySelector('.spectral-point'));
       assert.ok(![...w.document.querySelectorAll('button')].find(b => b.textContent === 'Save spectrum CSV').disabled);
       await settle(() => w.location.hash.includes('specsky=0') && w.location.hash.includes('speccomplete=0'));
+      if (scenario === 'RW Aur server') assert.equal(requests.length,2,'Only the overview and selected cell should transfer');
     } else if (scenario === 'match') {
       await settle(() => w.document.querySelector('.compare-status')?.textContent.includes('saved result'));
       assert.equal(w.document.querySelectorAll('.detector-grid canvas').length, 7);

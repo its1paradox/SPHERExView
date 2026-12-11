@@ -24,4 +24,23 @@ There were 119 exposure records in the spectrum. In the strict local-sky view, 1
 
 ## Release verification
 
+### Server-retained replay
+
+A loopback replay used the 65 × 65 FITS cube and full JSON from the previously
+verified AWS September visit. Across all 119 exposures, every aperture map
+matched the corresponding legacy map byte for byte after conversion to display
+row order and little-endian float32. The production browser bundle requested
+one overview (2,603,736 bytes) and one spectrum cell (9,561 bytes). The former
+workflow transferred 71,764,838 bytes including automatic FITS and manifest
+downloads. These are uncompressed payload sizes. Compressing each payload with
+gzip gave 705,758 and 28,517,513 bytes respectively.
+
+The browser reproduced all 11 complete and 108 usable CSV rows, including 97
+partial apertures, with the local sky retained. A second visit returned the
+same completed job ID and IndexedDB contained zero science payloads. This replay
+measures transfer and result reuse. Cold archive processing time depends on
+the field and archive availability.
+
+### Original extraction check
+
 All 163 backend tests and 88 frontend tests passed. A headless Edge run loaded the production bundle with the real center-cell measurements, selected the 108-exposure option and verified the exported CSV contained 108 rows, identified 97 partial apertures and recorded local sky retention. The saved-result integration test also checks that changing this selection submits no new comparison job.
