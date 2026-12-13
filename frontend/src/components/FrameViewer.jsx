@@ -104,7 +104,8 @@ export default function FrameViewer({
   const rawScale = displaySize / Math.max(maxW, maxH);
   const scale = rawScale >= 1 ? Math.round(rawScale) : rawScale;
 
-  const pixels = useFramePixels(visible ? [frames[Math.min(index, frames.length - 1)], frames[0]] : []);
+  const pixels = useFramePixels(visible ? [frames[Math.min(index, frames.length - 1)], frames[0]] : [],
+    visible && playing ? frames.slice(index + 1, index + 3) : []);
 
   // Contrast limits, recomputed when the mode/sliders change.
   const limits = useMemo(() => {
@@ -284,14 +285,14 @@ export default function FrameViewer({
 
   return (
     <section className="panel viewer">
-      <h2>{title}</h2>
-      {pixels.error ? <p role="alert">{pixels.error}</p> : pixels.loading && <p role="status">Loading frame…</p>}
+      <h2>{title}{pixels.loading && !pixels.error && <span className="frame-loading" role="status">Loading frame…</span>}</h2>
+      {pixels.error && <p role="alert">{pixels.error}</p>}
       <div className="frame-label">
         <span className="band">{f.label}</span>
         {f.metadata?.data_release && <span className="band">{f.metadata.data_release.toUpperCase()}</span>}
         <span className="datetime">{f.sublabel}</span>
       </div>
-      <canvas ref={canvasRef} onMouseMove={onMove} onMouseLeave={onLeave} onClick={onClick} />
+      <canvas ref={canvasRef} width={Math.round(maxW * scale)} height={Math.round(maxH * scale)} onMouseMove={onMove} onMouseLeave={onLeave} onClick={onClick} />
       <div className="coord-readout">
         {hover
           ? `\u03b1 ${hover.ra.toFixed(6)}\u00b0   \u03b4 ${hover.dec >= 0 ? '+' : ''}${hover.dec.toFixed(6)}\u00b0`

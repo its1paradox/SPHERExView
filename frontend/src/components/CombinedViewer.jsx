@@ -1,5 +1,5 @@
 import { useFramePixels } from '../lib/framePixels.js';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   astroToolboxLimits,
   percentileLimits,
@@ -77,6 +77,9 @@ export default function CombinedViewer({
   target, // { ra, dec }
   fov, // arcsec shown by the combined canvas
   view, // full display settings (both missions)
+  setView,
+  wisePending,
+  spherexPending,
   displaySize,
   speedMs,
   visible = true,
@@ -89,6 +92,7 @@ export default function CombinedViewer({
   const [copyStatus, setCopyStatus] = useState('');
   const canvasRef = useRef(null), referenceCanvas = useRef(null);
   const [referenceIndex, setReferenceIndex] = useState(0);
+  const previousFrames = useRef([]);
 
   useEffect(() => setCopyStatus(''), [pin]);
 
@@ -148,7 +152,14 @@ export default function CombinedViewer({
     [spherexFrames],
   );
 
-  const pixels = useFramePixels(visible ? [frames[Math.min(index, frames.length - 1)]?.f, frames[Math.min(referenceIndex, frames.length - 1)]?.f, wiseFrames[0]] : []);
+  const i = Math.min(index, frames.length - 1);
+  const entry = frames[i];
+  const reference = frames[Math.min(referenceIndex, frames.length - 1)];
+  const nWise = frames.filter(e => e.mission === 'WISE').length;
+  const nSpherex = frames.length - nWise;
+  const waiting = spherexPending && !nSpherex && index === frames.length - 1;
+  const pixels = useFramePixels(visible ? [entry?.f, reference?.f, wiseFrames[0]] : [],
+    visible && playing ? frames.slice(i + 1, i + 4).map(next => next.f) : []);
 
   // Contrast limits per mission (same algorithms as the panels above).
   const limits = useMemo(() => {
@@ -197,17 +208,21 @@ export default function CombinedViewer({
     [frames, target.ra, target.dec, displaySize, fov],
   );
 
-  useEffect(() => {
-    setIndex(0);
-    setReferenceIndex(0);
-    setPlaying(true);
+  useLayoutEffect(() => {
+    // The two missions can finish in either order. Retain the selected
+    // observations and the user's pause state as the other mission arrives.
+    const old = previousFrames.current;
+    const locate = position => Math.max(0, frames.findIndex(e => e.f === old[position]?.f));
+    setIndex(locate);
+    setReferenceIndex(locate);
+    previousFrames.current = frames;
   }, [frames]);
 
   useEffect(() => {
-    if (!visible || !playing || pixels.loading || pixels.error || frames.length < 2) return undefined;
-    const t = setInterval(() => setIndex((i) => (i + 1) % frames.length), speedMs);
-    return () => clearInterval(t);
-  }, [visible, playing, frames, speedMs, pixels.loading, pixels.error]);
+    if (!visible || !playing || waiting || pixels.loading || pixels.error || frames.length < 2) return;
+    const timer = setTimeout(() => setIndex((index + 1) % frames.length), speedMs);
+    return () => clearTimeout(timer);
+  }, [visible, playing, waiting, index, frames, speedMs, pixels.loading, pixels.error]);
 
   useEffect(() => {
     const draw = (canvas, frameIndex) => {
@@ -218,7 +233,7 @@ export default function CombinedViewer({
     const [vmin, vmax] = limits[i];
     const isWise = entry.mission === 'WISE';
     const useWiseDisplay = isWise || entry.f.wiseStyle;
-    const invert = useWiseDisplay ? view.wiseInvert : view.sxInvert;
+    const invert = !entry.f.colorScale && (useWiseDisplay ? view.wiseInvert : view.sxInvert);
     const stretch = useWiseDisplay ? view.wiseStretch : view.sxStretch;
     const smooth = useWiseDisplay ? view.wiseSmooth : view.sxSmooth;
 
@@ -301,28 +316,37 @@ export default function CombinedViewer({
     </section>
   );
 
-  const i = Math.min(index, frames.length - 1);
-  const entry = frames[i];
-  const reference = frames[Math.min(referenceIndex, frames.length - 1)];
-  const nWise = frames.filter((e) => e.mission === 'WISE').length;
+  const jumpTo = mission => {
+    setPlaying(false);
+    setIndex(frames.findIndex(e => e.mission === mission));
+  };
+  const change = (key, value) => setView(current => ({ ...current, [key]: value }));
+  const wiseDisplay = entry.mission === 'WISE' || entry.f.wiseStyle;
+  const prefix = wiseDisplay ? 'wise' : 'sx';
 
   return (
     <section className="panel viewer combined-viewer">
-      <h2>Combined timeline (WISE {'\u2192'} SPHEREx)</h2>
-      {pixels.error ? <p role="alert">{pixels.error}</p> : pixels.loading && <p role="status">Loading frame…</p>}
+      <h2>Combined timeline (WISE {'\u2192'} SPHEREx)
+        {pixels.loading && !pixels.error && <span className="frame-loading" role="status">Loading frame…</span>}
+      </h2>
+      {pixels.error && <p role="alert">{pixels.error}</p>}
       <div className="frame-label">
         <span className={`mission-tag ${entry.mission === 'WISE' ? 'wise' : 'spherex'}`}>
           {entry.mission}
         </span>
-        <span className="band">{entry.f.label}</span>
+        <span className="band" title={entry.f.label}>{entry.f.label}</span>
         {entry.f.metadata?.data_release && <span className="band">{entry.f.metadata.data_release.toUpperCase()}</span>}
         <span className="datetime">{fmtDate(entry.f)}</span>
       </div>
       <div className="timeline-analysis"><div className="timeline-image-pair">
-        <figure className="timeline-image-stage timeline-current"><figcaption><strong>Current frame</strong><span>{entry.mission} · {fmtDate(entry.f)}</span></figcaption><canvas ref={canvasRef} onClick={onClick} style={{ maxWidth: `min(100%, ${displaySize}px)` }} aria-label="Combined timeline image" /></figure>
-        <figure className="timeline-image-stage timeline-reference"><figcaption><strong>Reference epoch</strong><span>{reference.mission} · {fmtDate(reference.f)}</span></figcaption><canvas ref={referenceCanvas} onClick={onClick} style={{ maxWidth: `min(100%, ${displaySize}px)` }} aria-label="Reference epoch image" /></figure>
+        <figure className="timeline-image-stage timeline-current"><figcaption><strong>Current frame</strong><span>{entry.mission} · {fmtDate(entry.f)}</span></figcaption><canvas ref={canvasRef} width={displaySize} height={displaySize} onClick={onClick} style={{ maxWidth: `min(100%, ${displaySize}px)` }} aria-label="Combined timeline image" /></figure>
+        <figure className="timeline-image-stage timeline-reference"><figcaption><strong>Reference epoch</strong><span>{reference.mission} · {fmtDate(reference.f)}</span></figcaption><canvas ref={referenceCanvas} width={displaySize} height={displaySize} onClick={onClick} style={{ maxWidth: `min(100%, ${displaySize}px)` }} aria-label="Reference epoch image" /></figure>
       </div>
-      <div className="timeline-inspector"><span className="timeline-section-label">Temporal inspection</span><h3>Follow this sky position</h3><p className="timeline-target">{target.ra.toFixed(6)}°, {target.dec.toFixed(6)}° ICRS</p>
+      <aside className="timeline-inspector" aria-label="Timeline controls">
+      <div className="mission-jumps" role="group" aria-label="Jump to mission">
+        <button type="button" disabled={!nWise} aria-pressed={entry.mission === 'WISE'} onClick={() => jumpTo('WISE')}>WISE <span>{wisePending ? 'Loading…' : nWise}</span></button>
+        <button type="button" disabled={!nSpherex} aria-pressed={entry.mission === 'SPHEREx'} onClick={() => jumpTo('SPHEREx')}>SPHEREx <span>{spherexPending ? 'Loading…' : nSpherex}</span></button>
+      </div>
       {pin && (
         <div className="timeline-pin" aria-label="Pinned source">
           <span>{pin.ra.toFixed(7)}°, {pin.dec.toFixed(7)}° ICRS</span>
@@ -339,11 +363,6 @@ export default function CombinedViewer({
           {copyStatus && <span role="status">{copyStatus}</span>}
         </div>
       )}
-      <div className="coord-readout">
-        {`Shared sky frame: ${fov}\u2033 field \u00b7 north up, east left \u00b7 fixed ${(
-          fov / displaySize
-        ).toFixed(2)}\u2033/render pixel \u00b7 each frame placed via its own WCS`}
-      </div>
       <div className="controls">
         <button type="button" onClick={() => setPlaying((p) => !p)}>
           {playing ? 'Pause' : 'Play'}
@@ -382,18 +401,38 @@ export default function CombinedViewer({
         <span className="frame-count">
           {i + 1}/{frames.length}
         </span>
+        <label className="playback-speed">Interval
+          <input type="range" min="60" max="1200" step="20" value={speedMs} aria-label="Playback interval" onChange={event => change('speedMs', Number(event.target.value))} />
+          <output>{speedMs} ms</output>
+        </label>
       </div>
-      <div className="timeline-reference-controls"><button type="button" onClick={() => setReferenceIndex(i)}>Use current as reference</button><button type="button" onClick={() => setReferenceIndex(0)} disabled={referenceIndex === 0}>First epoch</button><p>Both images show the same sky frame. Click either image to pin a position. Different PSFs and wavelength sampling can affect apparent changes.</p></div>
+      <div className="timeline-quick-display">
+        <label>Image size<input type="range" min="150" max="900" step="10" value={displaySize} onChange={event => change('displaySize', Number(event.target.value))} /><output>{displaySize} px</output></label>
+        {wiseDisplay ? <>
+          <label>Brightness<input type="range" min="1" max="100" value={view.wiseBrightness} onChange={event => change('wiseBrightness', Number(event.target.value))} /><output>{view.wiseBrightness}</output></label>
+          <label>Contrast<input type="range" min="1" max="100" value={view.wiseContrast} onChange={event => change('wiseContrast', Number(event.target.value))} /><output>{view.wiseContrast}</output></label>
+        </> : entry.f.colorScale ? <span>Shared color scale across visits</span> : <label>Scale<select value={view.sxScaleMode} onChange={event => change('sxScaleMode', event.target.value)}>
+          <option value="percentile">Percentile</option><option value="zscale">ZScale</option>
+        </select></label>}
+        <label>Stretch<select value={view[prefix + 'Stretch']} onChange={event => change(prefix + 'Stretch', event.target.value)}>
+          <option value="linear">Linear</option><option value="asinh">Asinh</option><option value="sqrt">Square root</option><option value="log">Log</option>
+        </select></label>
+        <div className="timeline-toggles">
+          {!entry.f.colorScale && <label><input type="checkbox" checked={view[prefix + 'Invert']} onChange={event => change(prefix + 'Invert', event.target.checked)} />Invert</label>}
+          <label><input type="checkbox" checked={view[prefix + 'Smooth']} onChange={event => change(prefix + 'Smooth', event.target.checked)} />Smooth pixels</label>
+        </div>
+      </div>
+      <div className="timeline-reference-controls"><button type="button" onClick={() => setReferenceIndex(i)}>Use current as reference</button><button type="button" onClick={() => setReferenceIndex(0)} disabled={referenceIndex === 0}>First epoch</button></div>
       <p className="combined-note">
-        {`${nWise} WISE epochs (${fmtDate(frames[0].f)} \u2192 ${
-          nWise ? fmtDate(frames[nWise - 1].f) : ''
-        }) followed by ${frames.length - nWise} SPHEREx frames in chronological order \u2014 a high proper-motion source keeps moving in the same direction across the mission handoff.${
-          skippedNoCoverage
-            ? ` ${skippedNoCoverage} SPHEREx frame${skippedNoCoverage > 1 ? 's' : ''} without coverage at the target skipped.`
-            : ''
-        }`}
+        {wisePending ? 'Loading WISE epochs…' : spherexPending
+          ? `${nWise} WISE epochs · ${waiting && playing ? 'Waiting for SPHEREx. Playback will continue automatically.' : 'Preparing SPHEREx frames…'}`
+          : !nSpherex ? `${nWise} WISE epochs · No SPHEREx frames available.`
+          : !nWise ? `${nSpherex} SPHEREx frames · No WISE epochs available.`
+          : `${nWise} WISE epochs followed by ${nSpherex} SPHEREx frames.`}
+        {skippedNoCoverage > 0 && ` ${skippedNoCoverage} outside the target footprint.`}
       </p>
-      </div></div>
+      <p className="timeline-target">{target.ra.toFixed(6)}°, {target.dec.toFixed(6)}° ICRS · {fov}″<br />North up, east left · Click either image to pin.</p>
+      </aside></div>
     </section>
   );
 }

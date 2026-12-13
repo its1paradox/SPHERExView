@@ -119,12 +119,15 @@ def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega,
         columns.append(np.stack((xp - xm, yp - ym), axis=-1))
     jacobian = np.stack(columns, axis=-1)
     finite = np.isfinite(jacobian).all(axis=(1, 2)) & np.isfinite(x) & np.isfinite(y)
-    for i in np.flatnonzero(finite):
-        axes, scales, _ = np.linalg.svd(jacobian[i])
-        a, b = radius * scales
+    indices = np.flatnonzero(finite)
+    axes, scales, _ = np.linalg.svd(jacobian[indices])
+    angles = np.arctan2(axes[:, 1, 0], axes[:, 0, 0])
+    # Group only equal clipped shapes. Each reduction still traverses the same
+    # native pixels in the same row-major order as a single-position sum.
+    groups = {}
+    for i, (a, b), theta in zip(indices, radius * scales, angles):
         if not (0 < b <= a < 100):
             continue
-        theta = np.arctan2(axes[1, 0], axes[0, 0])
         # A common native-pixel bounding box makes the covariance accounting explicit.
         half = int(np.ceil(2.5 * a + 1))
         cx, cy = int(np.floor(x[i])), int(np.floor(y[i]))
@@ -133,46 +136,74 @@ def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega,
         if x1 <= x0 or y1 <= y0:
             continue
         shape = (y1 - y0, x1 - x0)
-        def mask(scale):
-            return exact_ellipse(shape, x[i] - x0, y[i] - y0, a * scale, b * scale, theta)
-        aperture = mask(1)
-        sky = np.maximum(0, mask(2.5) - mask(1.5))
-        sl = np.s_[y0:y1, x0:x1]
-        good = valid[sl]
-        usable_sky = sky_valid[sl] & good
-        ap_coverage = np.sum(aperture * good) / (np.pi * a * b)
-        sky_coverage = np.sum(sky * usable_sky) / (np.pi * a * b * (2.5**2 - 1.5**2))
-        maps["aperture_coverage"].flat[i] = min(1, ap_coverage)
-        maps["sky_coverage"].flat[i] = min(1, sky_coverage)
-        if ap_coverage <= 0:
-            continue
-        complete = ap_coverage >= METHOD["minimum_aperture_coverage"]
-        aw = aperture * omega[sl] * good
-        intensity = np.where(good, sci[sl], 0)
-        var = np.where(good, variance[sl], 0)
-        maps["usable_flux"].flat[i] = np.sum(1e12 * aw * intensity)
-        maps["usable_variance"].flat[i] = np.sum((1e12 * aw) ** 2 * var)
-        if complete:
-            maps["flux"].flat[i] = maps["usable_flux"].flat[i]
-            maps["variance"].flat[i] = maps["usable_variance"].flat[i]
-        used = aw > 0
-        maps["wavelength"].flat[i] = np.sum(aw[used] * wavelength[sl][used]) / aw.sum()
-        maps["bandwidth"].flat[i] = np.sum(aw[used] * bandwidth[sl][used]) / aw.sum()
-        maps["lambda_min"].flat[i] = np.min(wavelength[sl][used])
-        maps["lambda_max"].flat[i] = np.max(wavelength[sl][used])
-        if sky_coverage < METHOD["minimum_sky_coverage"]:
-            continue
-        sw = sky * omega[sl] * usable_sky
-        if sw.sum() <= 0 or sw.sum() ** 2 / np.sum(sw ** 2) < 10:
-            continue
-        sw /= sw.sum()
-        coefficients = 1e12 * (aw - aw.sum() * sw)
-        maps["usable_sky_flux"].flat[i] = np.sum(coefficients * intensity)
-        maps["usable_sky_variance"].flat[i] = np.sum(coefficients ** 2 * var)
-        if complete:
-            maps["sky_flux"].flat[i] = maps["usable_sky_flux"].flat[i]
-            maps["sky_variance"].flat[i] = maps["usable_sky_variance"].flat[i]
+        groups.setdefault(shape, []).append((i, x0, y0, a, b, theta))
+    for shape, positions in groups.items():
+        # Bound temporary arrays even for large or strongly distorted apertures.
+        batch_size = max(1, 65536 // math.prod(shape))
+        for start in range(0, len(positions), batch_size):
+            batch = positions[start:start + batch_size]
+            aperture = np.empty((len(batch), *shape))
+            sky = np.empty_like(aperture)
+            for row, (i, x0, y0, a, b, theta) in enumerate(batch):
+                dx, dy = x[i] - x0, y[i] - y0
+                aperture[row] = exact_ellipse(shape, dx, dy, a, b, theta)
+                outer = exact_ellipse(shape, dx, dy, a * 2.5, b * 2.5, theta)
+                inner = exact_ellipse(shape, dx, dy, a * 1.5, b * 1.5, theta)
+                sky[row] = np.maximum(0, outer - inner)
+            indices, left, bottom = np.array([p[:3] for p in batch]).T
+            area = np.array([np.pi * p[3] * p[4] for p in batch])
+            rows = bottom[:, None, None] + np.arange(shape[0])[None, :, None]
+            cols = left[:, None, None] + np.arange(shape[1])[None, None, :]
+            _measure_batch(maps, indices, area, aperture, sky, (rows, cols),
+                           sci, variance, wavelength, bandwidth, valid, sky_valid, omega)
     return maps
+
+
+def _measure_batch(maps, indices, area, aperture, sky, pixels,
+                   sci, variance, wavelength, bandwidth, valid, sky_valid, omega):
+    good = valid[pixels]
+    usable_sky = sky_valid[pixels] & good
+    ap_coverage = np.sum(aperture * good, axis=(1, 2)) / area
+    sky_coverage = np.sum(sky * usable_sky, axis=(1, 2)) / (area * (2.5**2 - 1.5**2))
+    maps["aperture_coverage"].flat[indices] = np.minimum(1, ap_coverage)
+    maps["sky_coverage"].flat[indices] = np.minimum(1, sky_coverage)
+    usable = ap_coverage > 0
+    if not usable.any():
+        return
+    complete = ap_coverage >= METHOD["minimum_aperture_coverage"]
+    solid_angle = omega[pixels]
+    aw = aperture * solid_angle * good
+    intensity = np.where(good, sci[pixels], 0)
+    var = np.where(good, variance[pixels], 0)
+    ap_area = aw.sum(axis=(1, 2))
+    wave, width = wavelength[pixels], bandwidth[pixels]
+    # Preserve the compact summation order for the irregular wavelength mask.
+    for row in np.flatnonzero(usable):
+        used = aw[row] > 0
+        weights = aw[row][used]
+        wavelengths = wave[row][used]
+        i = indices[row]
+        maps["wavelength"].flat[i] = np.sum(weights * wavelengths) / ap_area[row]
+        maps["bandwidth"].flat[i] = np.sum(weights * width[row][used]) / ap_area[row]
+        maps["lambda_min"].flat[i] = np.min(wavelengths)
+        maps["lambda_max"].flat[i] = np.max(wavelengths)
+
+    def store(prefix, keep, coefficients):
+        flux = np.sum(coefficients * intensity, axis=(1, 2))
+        uncertainty = np.sum(coefficients ** 2 * var, axis=(1, 2))
+        for name, mask in (("usable_" + prefix, keep), (prefix, keep & complete)):
+            maps[name + "flux"].flat[indices[mask]] = flux[mask]
+            maps[name + "variance"].flat[indices[mask]] = uncertainty[mask]
+
+    store("", usable, 1e12 * aw)
+    sw = sky * solid_angle * usable_sky
+    total = sw.sum(axis=(1, 2))
+    squares = np.sum(sw ** 2, axis=(1, 2))
+    effective = np.divide(total ** 2, squares, out=np.zeros_like(total), where=squares > 0)
+    has_sky = usable & (sky_coverage >= METHOD["minimum_sky_coverage"]) & (total > 0) & (effective >= 10)
+    if has_sky.any():
+        sw /= np.where(has_sky, total, 1)[:, None, None]
+        store("sky_", has_sky, 1e12 * (aw - ap_area[:, None, None] * sw))
 
 
 def save_spectra(path, spectra, wcs, recipe, epoch, inputs=()):

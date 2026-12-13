@@ -65,7 +65,7 @@ async function mount(hash = '', responseOverride, workspace = false) {
     else if (parsed.pathname === '/api/detector-comparison/' + 'a'.repeat(32)) result = {status:'cancelled', message:'Fixture job ended'};
     else if (parsed.pathname.startsWith('/static/cutouts/')) result = {data_b64: data};
     else throw new Error(`Unexpected request: ${url}`);
-    if (responseOverride) result = responseOverride(parsed, result);
+    if (responseOverride) result = await responseOverride(parsed, result);
     return Response.json(structuredClone(result));
   };
   const bundle = workspace ? await build({entryPoints:['src/workspace.jsx'], bundle:true, format:'iife',
@@ -101,6 +101,55 @@ test('one target opens both views and switching tabs reuses the loaded timeline'
     assert.deepEqual(queries(), initial);
     assert.deepEqual(app.errors, []);
   } finally { app.dom.window.close(); }
+});
+
+test('playback waits at the WISE boundary and automatically displays late SPHEREx frames in order', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app = await mount('#ra=10&dec=-5&speed=140', async (url, result) => {
+    if (url.pathname === '/api/epoch-coadds') await gate;
+    return result;
+  });
+  try {
+    const position = () => app.q('.combined-viewer .frame-count')?.textContent;
+    await settle(() => position() === '2/2');
+    await new Promise(resolve => setTimeout(resolve, 320));
+    assert.equal(position(), '2/2');
+    assert.match(app.q('.combined-note').textContent, /Waiting for SPHEREx/);
+    release();
+    await settle(() => position() === '3/4');
+    assert.match(app.q('.timeline-current figcaption').textContent, /SPHEREx/);
+    await settle(() => position() === '4/4');
+    await settle(() => position() === '1/4');
+    const buttons = app.w.document.querySelectorAll('.mission-jumps button');
+    buttons[1].click();
+    await settle(() => position() === '3/4');
+    assert.ok(app.button('Play'));
+    buttons[0].click();
+    await settle(() => position() === '1/4');
+    assert.equal(app.requests.length, 2);
+    assert.deepEqual(app.errors, []);
+  } finally { release(); app.dom.window.close(); }
+});
+
+test('a late second mission preserves a paused frame and its reference', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app = await mount('#ra=10&dec=-5&speed=1200', async (url, result) => {
+    if (url.pathname === '/api/epoch-coadds') await gate;
+    return result;
+  });
+  try {
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent === '1/2');
+    app.q('[aria-label="Next timeline frame"]').click();
+    await settle(() => app.q('.combined-viewer .frame-count').textContent === '2/2');
+    app.button('Use current as reference').click();
+    await settle(() => app.q('.timeline-reference figcaption').textContent.includes('2010-07-01'));
+    release();
+    await settle(() => app.q('.combined-viewer .frame-count').textContent === '2/4');
+    assert.ok(app.button('Play'));
+    assert.match(app.q('.timeline-reference figcaption').textContent, /2010-07-01/);
+  } finally { release(); app.dom.window.close(); }
 });
 
 test('timeline defaults and explicit bookmark panel choices survive URL round trips', () => {

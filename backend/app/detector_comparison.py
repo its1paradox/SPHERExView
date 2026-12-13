@@ -17,7 +17,7 @@ import threading
 import warnings
 from dataclasses import dataclass
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from . import research
@@ -497,14 +497,14 @@ def save_epoch(path, epoch, products, wcs, recipe, provenance):
 
 
 def prefetch_downloads(images, recipe, downloader, cancelled):
-    """At most four in-flight downloads; consume in deterministic input order."""
-    workers = min(4, max(1, int(os.getenv("SPHEREX_COMPARISON_FETCH_WORKERS", os.getenv("SPHEREX_FETCH_WORKERS", "4")))))
+    """Prefetch across detector boundaries, consuming in deterministic input order."""
+    workers = min(8, max(1, int(os.getenv("SPHEREX_COMPARISON_FETCH_WORKERS", os.getenv("SPHEREX_FETCH_WORKERS", "4")))))
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="comparison-fits")
     queue, remaining = deque(), iter(images)
     def fill():
         if cancelled.is_set():
             raise Cancelled()
-        while len(queue) < 4:
+        while len(queue) < 2 * workers:
             im = next(remaining, None)
             if im is None:
                 break
@@ -565,47 +565,50 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
     for k, (rows_in_epoch, grouping, start, end) in enumerate(groups):
         epoch = {"inventory_releases": releases.release_summary(releases.product_release(im.access_url, im.survey) for im in rows_in_epoch)["data_releases"], "index": k, "grouping": grouping, "mjd_start": float(start), "mjd_end": float(end), "datetime_start": Time(start, format="mjd").isot, "datetime_end": Time(end, format="mjd").isot, "tiles": []}
         products, epoch_inputs, spectral_samples = {}, [], []
-        for detector, sub in enumerate(selected[k], start=1):
-            accumulator, accepted, failures = Accumulator(n), [], []
-            for im, url, download in prefetch_downloads(sub, recipe, downloader, cancelled):
-                if cancelled.is_set():
-                    raise Cancelled()
-                record = {"data_release": releases.product_release(im.access_url, im.survey), "superseded_products": im.extra.get("superseded_products", []), "epoch": k, "detector": detector, "obs_id": im.obs_id, "did": str(im.extra.get("obs_publisher_did", "")), "url": im.access_url, "cutout_url": url, "archive_mjd_mid": float(im.mjd_mid), "archive_mjd_start": im.t_min, "archive_mjd_end": im.t_max}
-                record["input_index"] = len(provenance)
-                try:
-                    path = download.result()
-                    with research.source_scope():
-                        samples = loader(path, im, recipe, wcs, n)
-                    if samples.index.size:
-                        accumulator.add(samples)
-                        accepted.append(samples.mjd)
-                    else:
-                        failures.append("no_valid_samples")
-                    record.update(samples.metadata, status="accepted", coadd_status="ready" if samples.index.size else "no_valid_samples")
-                    if recipe.include_spectra and samples.spectrum is not None:
-                        spectral_samples.append({"detector": detector, "obs_id": im.obs_id, "mjd": samples.mjd,
-                            "data_release": record["data_release"], "input_index": len(provenance), "arrays": samples.spectrum})
-                except (Cancelled, research.CacheCapacityError):
-                    raise
-                except Exception as exc:
-                    status = getattr(exc, "code", "no_overlap" if isinstance(exc, sx.CutoutNoOverlapError) else "input_error")
-                    record.update(status=status, reason=str(exc))
-                    failures.append(status)
-                finally:
-                    if download.done() and not download.cancelled() and download.exception() is None:
-                        research.unpin(download.result())
-                provenance.append(record)
-                epoch_inputs.append(record)
-                finished += 1
-                progress(f"Epoch {k + 1}/{len(groups)} · D{detector} · {finished}/{selected_total} exposures", finished, selected_total)
-            maps = accumulator.finish(recipe.min_exposures)
-            has_data = bool(np.isfinite(maps["intensity"]).any())
-            tile = {"detector": detector, "status": "ok" if has_data else "missing" if not sub else "unavailable", "n_inventory": sum(detector_of(im) == detector for im in rows_in_epoch), "n_selected": len(sub), "n_accepted": len(accepted), "failures": {code: failures.count(code) for code in set(failures)}, "mjd_start": min(accepted) if accepted else None, "mjd_end": max(accepted) if accepted else None}
-            tile.update(releases.release_summary(r["data_release"] for r in epoch_inputs if r["detector"] == detector and r["status"] == "accepted" and r["coadd_status"] == "ready"))
-            if sub:
-                products[detector] = maps
-                tile["maps"] = encode_maps(maps)
-            epoch["tiles"].append(tile)
+        ordered = [im for sub in selected[k] for im in sub]
+        with closing(prefetch_downloads(ordered, recipe, downloader, cancelled)) as downloads:
+            for detector, sub in enumerate(selected[k], start=1):
+                accumulator, accepted, failures = Accumulator(n), [], []
+                for _ in sub:
+                    im, url, download = next(downloads)
+                    if cancelled.is_set():
+                        raise Cancelled()
+                    record = {"data_release": releases.product_release(im.access_url, im.survey), "superseded_products": im.extra.get("superseded_products", []), "epoch": k, "detector": detector, "obs_id": im.obs_id, "did": str(im.extra.get("obs_publisher_did", "")), "url": im.access_url, "cutout_url": url, "archive_mjd_mid": float(im.mjd_mid), "archive_mjd_start": im.t_min, "archive_mjd_end": im.t_max}
+                    record["input_index"] = len(provenance)
+                    try:
+                        path = download.result()
+                        with research.source_scope():
+                            samples = loader(path, im, recipe, wcs, n)
+                        if samples.index.size:
+                            accumulator.add(samples)
+                            accepted.append(samples.mjd)
+                        else:
+                            failures.append("no_valid_samples")
+                        record.update(samples.metadata, status="accepted", coadd_status="ready" if samples.index.size else "no_valid_samples")
+                        if recipe.include_spectra and samples.spectrum is not None:
+                            spectral_samples.append({"detector": detector, "obs_id": im.obs_id, "mjd": samples.mjd,
+                                "data_release": record["data_release"], "input_index": len(provenance), "arrays": samples.spectrum})
+                    except (Cancelled, research.CacheCapacityError):
+                        raise
+                    except Exception as exc:
+                        status = getattr(exc, "code", "no_overlap" if isinstance(exc, sx.CutoutNoOverlapError) else "input_error")
+                        record.update(status=status, reason=str(exc))
+                        failures.append(status)
+                    finally:
+                        if download.done() and not download.cancelled() and download.exception() is None:
+                            research.unpin(download.result())
+                    provenance.append(record)
+                    epoch_inputs.append(record)
+                    finished += 1
+                    progress(f"Epoch {k + 1}/{len(groups)} · D{detector} · {finished}/{selected_total} exposures", finished, selected_total)
+                maps = accumulator.finish(recipe.min_exposures)
+                has_data = bool(np.isfinite(maps["intensity"]).any())
+                tile = {"detector": detector, "status": "ok" if has_data else "missing" if not sub else "unavailable", "n_inventory": sum(detector_of(im) == detector for im in rows_in_epoch), "n_selected": len(sub), "n_accepted": len(accepted), "failures": {code: failures.count(code) for code in set(failures)}, "mjd_start": min(accepted) if accepted else None, "mjd_end": max(accepted) if accepted else None}
+                tile.update(releases.release_summary(r["data_release"] for r in epoch_inputs if r["detector"] == detector and r["status"] == "accepted" and r["coadd_status"] == "ready"))
+                if sub:
+                    products[detector] = maps
+                    tile["maps"] = encode_maps(maps)
+                epoch["tiles"].append(tile)
         epoch.update(releases.release_summary(r["data_release"] for r in epoch_inputs if r["status"] == "accepted" and r["coadd_status"] == "ready"))
         epoch["spectrum_release_summary"] = releases.release_summary(s["data_release"] for s in spectral_samples)
         epoch["spectra_enabled"] = recipe.include_spectra
@@ -625,6 +628,15 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
             for meta, sample in zip(epoch["spectra"], spectral_samples):
                 meta["maps"] = encode_maps(sample["arrays"])
         epochs.append(epoch)
+        if deferred and k == 0 and len(groups) > 1 and not cancelled.is_set():
+            # A visit is immutable once its six slots and spectrum FITS are closed.
+            # Keep it separate from the complete result and the recipe cache.
+            research.write_json(output_dir / "first-epoch.json", {
+                "recipe": recipe.model_dump(mode="json"), "width": n, "height": n,
+                "wcs": imaging.wcs_to_dict(wcs, n), "epochs": [epoch], "inputs": epoch_inputs,
+                "epoch_count": len(groups), "n_selected": selected_total,
+                "preview_subset": any(row["status"] == "preview_excluded" for row in excluded),
+            })
         research.maintain_outputs(research.workspace())
     if cancelled.is_set():
         raise Cancelled()

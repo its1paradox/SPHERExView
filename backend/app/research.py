@@ -1,5 +1,6 @@
 """Bounded source and product storage with a persistent owner-scoped recipe index."""
 from contextvars import ContextVar, copy_context
+from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
@@ -61,8 +62,12 @@ def _trim_sources(required=0):
     global _source_budget_key, _source_remaining
     entries = files(root() / 'sources')
     total = sum(s.st_size for _, s in entries)
+    limit = budget('source')
+    # Amortize directory scans across several downloads when the cache is full.
+    # Active readers remain pinned even if that leaves less spare capacity.
+    spare = min(limit // 100, 16 * 1024**2) if total + required > limit else 0
     for path, stat in sorted(entries, key=lambda item: item[1].st_mtime):
-        if total + required <= budget('source'):
+        if total + required + spare <= limit:
             break
         # In-progress downloads and all active readers are protected.
         if _pinned.get(str(path)) or '.tmp.' in path.name:
@@ -328,6 +333,17 @@ def map_context(pool, function, items):
         context, item = pair
         return context.run(function, item)
     return pool.map(run, [(copy_context(), item) for item in items])
+
+
+def ordered_window(pool, function, items, workers):
+    """Keep downloads moving across slow inputs, bounding completed arrays in memory."""
+    pending = deque()
+    for item in items:
+        pending.append(pool.submit(copy_context().run, function, item))
+        if len(pending) >= workers * 2:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
 
 
 @router.get('/history')

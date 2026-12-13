@@ -12,7 +12,7 @@ from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from astropy.io import fits
 
 from . import detector_comparison as dc
@@ -65,6 +65,8 @@ def _run(job_id, recipe, cancel):
             (result_dir(job_id) / name).unlink(missing_ok=True)
         with _lock:
             _jobs[job_id].update(status="error", message=str(exc))
+    finally:
+        (result_dir(job_id) / 'first-epoch.json').unlink(missing_ok=True)
 
 
 def _run_guarded(job_id, recipe, cancel, lease):
@@ -133,7 +135,10 @@ def comparison_status(job_id: str):
     with _lock:
         job = _jobs.get(job_id)
         if job and job.get("workspace") == (str(research.current.get()) if research.current.get() else None):
-            return {"job_id": job_id, **{key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh")}}
+            state = {key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh")}
+            if job["status"] == "running" and (path / "first-epoch.json").is_file():
+                state["first_epoch_ready"] = True
+            return {"job_id": job_id, **state}
     if (path / "result.json").is_file() or (path / 'overview.json').is_file():
         return {"job_id": job_id, "status": "complete", "message": "Comparison ready"}
     raise HTTPException(404, "Comparison not found")
@@ -157,6 +162,28 @@ def _completed(job_id):
     if not (path / "result.json").is_file() and not (path / 'overview.json').is_file():
         raise HTTPException(410, "Temporary comparison expired or is not complete. Refresh the target to rebuild it.")
     return path
+
+
+def _first_epoch_path(job_id):
+    path = result_dir(job_id) / "first-epoch.json"
+    with _lock:
+        job = _jobs.get(job_id)
+        if (job and job["status"] == "running" and research.current.get()
+                and job["workspace"] == str(research.current.get()) and not job["cancel"].is_set()):
+            if path.is_file():
+                return path
+    return None
+
+
+@router.get("/{job_id}/first-epoch")
+def first_epoch(job_id: str):
+    path = _first_epoch_path(job_id)
+    if path:
+        try:
+            return Response(path.read_bytes(), media_type="application/json")
+        except FileNotFoundError:
+            pass  # The complete result superseded this handoff.
+    raise HTTPException(404, "First epoch not available separately")
 
 
 @router.get("/{job_id}/result")
@@ -193,7 +220,8 @@ def _full_result(path):
 
 @router.get('/{job_id}/spectra/{epoch}/cell/{index}')
 def spectrum_cell(job_id: str, epoch: int, index: int):
-    path = _completed(job_id) / f'spectrum-{epoch}.fits'
+    folder = result_dir(job_id) if epoch == 0 and _first_epoch_path(job_id) else _completed(job_id)
+    path = folder / f'spectrum-{epoch}.fits'
     if epoch < 0 or index < 0 or not path.is_file():
         raise HTTPException(404, 'Spectrum cell unavailable')
     with fits.open(path, memmap=True) as hdus:

@@ -189,20 +189,16 @@ def _build_stack(
     cutouts = []
     omissions = []
     skipped = 0
-    idx = 0
     workers = max(1, int(os.getenv("SPHEREX_FETCH_WORKERS", "2")))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        while idx < len(images):
+        for res in research.ordered_window(pool, fetch_one, images, workers):
             batching.check_space(STATIC_DIR)
-            batch = images[idx : idx + workers]
-            idx += len(batch)
-            for res in research.map_context(pool, fetch_one, batch):
-                if "failure" in res:
-                    omissions.append(res["failure"])
-                    skipped += 1
-                else:
-                    research.store_pixels(res)
-                    cutouts.append(res)
+            if "failure" in res:
+                omissions.append(res["failure"])
+                skipped += 1
+            else:
+                research.store_pixels(res)
+                cutouts.append(res)
 
     cutouts.sort(key=lambda c: (c["metadata"].get("mjd_mid") is None, c["metadata"].get("mjd_mid") or 0))
     return {
@@ -461,10 +457,9 @@ def _fetch_aligned(
     workers = max(1, int(os.getenv("SPHEREX_FETCH_WORKERS", "2")))
     exposures = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for start in range(0, len(images), workers):
-            for result in research.map_context(pool, fetch_one, images[start:start + workers]):
-                if result is not None:
-                    exposures.append(batching.spill(result, len(exposures)))
+        for result in research.ordered_window(pool, fetch_one, images, workers):
+            if result is not None:
+                exposures.append(batching.spill(result, len(exposures)))
     return exposures, batching.Skipped(omissions)
 
 

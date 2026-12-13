@@ -160,6 +160,7 @@ export default function App({ visible = true, initialHash = window.location.hash
   // Epoch coadds for the combined timeline (lazy, cached per recipe).
   const [combinedCoadds, setCombinedCoadds] = useState([]);
   const [combinedCoaddStatus, setCombinedCoaddStatus] = useState(null);
+  const [coaddsPending, setCoaddsPending] = useState(false);
   const combinedCoaddKey = useRef(null);
   const combinedCoaddAbort = useRef(null);
   const [processing, setProcessing] = useState({});
@@ -223,6 +224,7 @@ export default function App({ visible = true, initialHash = window.location.hash
     combinedCoaddKey.current = key;
     const controller = new AbortController();
     combinedCoaddAbort.current = controller;
+    setCoaddsPending(true);
     setCombinedCoadds([]);
     setCombinedCoaddStatus(
       `Building ${recipe.label.toLowerCase()}\u2026 one stack per sky-pass visit.`,
@@ -255,6 +257,7 @@ export default function App({ visible = true, initialHash = window.location.hash
         )
         .then((d) => {
           if (combinedCoaddKey.current !== key) return;
+          setCoaddsPending(false);
           setProcessing(previous => ({ ...previous, coadds: {
             attempted: d.n_exposures_input, contributing: d.n_exposures_contributing,
             skipped: d.n_exposures_skipped || 0, omissions: d.omissions || [],
@@ -272,6 +275,7 @@ export default function App({ visible = true, initialHash = window.location.hash
         .catch((err) => {
           if (err.name === 'AbortError' || combinedCoaddKey.current !== key) return;
           combinedCoaddKey.current = null;
+          setCoaddsPending(false);
           setCombinedCoaddStatus(`${recipe.label} failed: ${err.message}`);
         });
     }, 300);
@@ -456,24 +460,19 @@ export default function App({ visible = true, initialHash = window.location.hash
             {loading && <span className="timeline-spinner" aria-hidden="true" />}
             {status || (queried ? 'Field loaded.' : 'Choose a sky position and fetch images to begin.')}
           </div>
-          {Object.keys(processingDetails).length > 0 && <details className="processing-details">
-            <summary>Observation processing details</summary>
-            <p>All discovered observations matching the selected release and channels are attempted. Download failures, missing metadata and no-overlap exclusions are listed below. Channel thresholds and quality masks still apply.</p>
-            <pre>{JSON.stringify(processingDetails, null, 2)}</pre>
-          </details>}
           {(wise?.error || (rawNeeded && individual?.error)) && <p className="status error" role="alert">
             {[wise?.error, rawNeeded && individual?.error].filter(Boolean).join(' · ')}
           </p>}
           {coordsError && <p className="status error" role="alert">{coordsError}</p>}
           {view.showCombined && (
             <div className="timeline-primary" aria-label="Combined timeline view">
-              {view.combinedMode !== 'exposures' && combinedCoaddStatus && (
-                <p className="status coadd-note" role="status">{combinedCoaddStatus}</p>
-              )}
               {queried && ((view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds).length > 0 ||
                 wiseFrames.length > 0) ? (
                   <CombinedViewer
                     visible={visible}
+                    setView={setView}
+                    wisePending={!wise}
+                    spherexPending={view.combinedMode === 'exposures' ? !individual : coaddsPending}
                     wiseFrames={wiseFrames}
                     spherexFrames={view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds}
                     target={queried}
@@ -498,8 +497,16 @@ export default function App({ visible = true, initialHash = window.location.hash
                     <p className="combined-note">Chronological playback · shared sky coordinates · linked source pin</p>
                   </section>
                 )}
+              {view.combinedMode !== 'exposures' && combinedCoaddStatus && (
+                <p className="status coadd-note" role="status">{combinedCoaddStatus}</p>
+              )}
             </div>
           )}
+          {Object.keys(processingDetails).length > 0 && <details className="processing-details">
+            <summary>Observation processing details</summary>
+            <p>All discovered observations matching the selected release and channels are attempted. Download failures, missing metadata and no-overlap exclusions are listed below. Channel thresholds and quality masks still apply.</p>
+            <pre>{JSON.stringify(processingDetails, null, 2)}</pre>
+          </details>}
           {!view.showCombined && !view.showWise && !view.showSpherex && (
             <p className="timeline-placeholder">Choose a panel above to display the images.</p>
           )}
