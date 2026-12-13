@@ -7,13 +7,14 @@ pixel overlap. The small-aperture affine approximation is recorded explicitly.
 from . import research
 import hashlib
 import json
+import math
 import re
 
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 import numpy as np
-from photutils.aperture import EllipticalAperture
+from photutils.geometry import elliptical_overlap_grid
 
 from . import spherex_client as sx
 from . import releases
@@ -79,6 +80,23 @@ def solid_angles(header, detector, release, xcal, ycal):
     return omega, {"solid_angle_url": url, "solid_angle_sha256": digest, "solid_angle_version": version}
 
 
+def exact_ellipse(shape, x, y, a, b, theta):
+    """Photutils exact overlap on its native bounding box, clipped to the cutout."""
+    c, s = np.cos(theta), np.sin(theta)
+    dx = np.sqrt((a*c)**2 + (b*s)**2)
+    dy = np.sqrt((a*s)**2 + (b*c)**2)
+    left, right = math.floor(x-dx+.5), math.ceil(x+dx+.5)
+    bottom, top = math.floor(y-dy+.5), math.ceil(y+dy+.5)
+    result = np.zeros(shape)
+    x0, x1 = max(0, left), min(shape[1], right)
+    y0, y1 = max(0, bottom), min(shape[0], top)
+    if x0 < x1 and y0 < y1:
+        weights = elliptical_overlap_grid(left-.5-x, right-.5-x, bottom-.5-y, top-.5-y,
+                                         right-left, top-bottom, a, b, theta, 1, 1)
+        result[y0:y1, x0:x1] = weights[y0-bottom:y1-bottom, x0-left:x1-left]
+    return result
+
+
 def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega, sky_wcs, wcs_out, n, radius):
     """Return one measurement per output grid center; no reprojection of flux.
 
@@ -116,9 +134,7 @@ def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega,
             continue
         shape = (y1 - y0, x1 - x0)
         def mask(scale):
-            ap = EllipticalAperture((x[i] - x0, y[i] - y0), a * scale, b * scale, theta=theta)
-            values = ap.to_mask(method="exact").to_image(shape)
-            return values if values is not None else np.zeros(shape)
+            return exact_ellipse(shape, x[i] - x0, y[i] - y0, a * scale, b * scale, theta)
         aperture = mask(1)
         sky = np.maximum(0, mask(2.5) - mask(1.5))
         sl = np.s_[y0:y1, x0:x1]

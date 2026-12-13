@@ -85,34 +85,45 @@ def start_comparison(recipe: dc.Recipe):
         raise HTTPException(410, str(exc)) from exc
     hosting.validate_comparison(recipe)
     workspace = research.current.get()
-    if research.view.get() and not research.refresh.get():
-        existing = library.lookup(workspace, 'detectors', library.recipe_key('comparison', recipe.model_dump(mode='json')))
-        if existing and (result_dir(existing['product'])/'overview.json').is_file():
-            return {'job_id': existing['product'], 'status': 'complete'}
-    lease = hosting.acquire()
+    key = library.recipe_key('comparison', recipe.model_dump(mode='json')) if research.view.get() else None
+    owner = str(workspace) if workspace else None
+    lease = None
     job_id = None
     try:
         with _lock:
+            if key:
+                for existing_id, job in _jobs.items():
+                    if (job.get("workspace") == owner and job.get("recipe_key") == key
+                            and job["status"] in ("queued", "running") and not job["cancel"].is_set()
+                            and job.get("refresh") == research.refresh.get()):
+                        return {"job_id": existing_id, "status": job["status"]}
+                if not research.refresh.get():
+                    existing = library.lookup(workspace, 'detectors', key)
+                    if existing and (result_dir(existing['product'])/'overview.json').is_file():
+                        return {'job_id': existing['product'], 'status': 'complete'}
+            lease = hosting.acquire()
             if sum(j["status"] in ("queued", "running") for j in _jobs.values()) >= _max_jobs:
                 raise HTTPException(429, "The comparison server is busy; cancel a job or wait for completion")
             # Disk exports survive registry eviction and server restarts.
             terminal = [key for key, value in _jobs.items() if value["status"] not in ("queued", "running")]
-            for key in terminal[:-8]:
-                _jobs.pop(key)
+            for finished_id in terminal[:-8]:
+                _jobs.pop(finished_id)
             job_id, cancel = uuid.uuid4().hex, threading.Event()
-            _jobs[job_id] = {"status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": str(workspace) if workspace else None}
-        research.hold(research.workspace())
-        try:
-            _pool.submit(copy_context().run, _run_guarded, job_id, recipe, cancel, lease)
-        except BaseException:
-            research.release(research.workspace())
-            raise
+            _jobs[job_id] = {"status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": owner, "recipe_key": key, "refresh": research.refresh.get()}
+            research.hold(research.workspace())
+            try:
+                _pool.submit(copy_context().run, _run_guarded, job_id, recipe, cancel, lease)
+            except BaseException:
+                del _jobs[job_id]
+                research.release(research.workspace())
+                raise
         return {"job_id": job_id, "status": "queued"}
     except BaseException:
         if job_id is not None:
             with _lock:
                 _jobs.pop(job_id, None)
-        lease.release()
+        if lease:
+            lease.release()
         raise
 
 
@@ -122,7 +133,7 @@ def comparison_status(job_id: str):
     with _lock:
         job = _jobs.get(job_id)
         if job and job.get("workspace") == (str(research.current.get()) if research.current.get() else None):
-            return {"job_id": job_id, **{key: value for key, value in job.items() if key not in ("cancel", "workspace")}}
+            return {"job_id": job_id, **{key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh")}}
     if (path / "result.json").is_file() or (path / 'overview.json').is_file():
         return {"job_id": job_id, "status": "complete", "message": "Comparison ready"}
     raise HTTPException(404, "Comparison not found")

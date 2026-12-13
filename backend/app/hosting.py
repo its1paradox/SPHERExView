@@ -13,7 +13,11 @@ from fastapi import HTTPException
 from starlette.datastructures import QueryParams
 from starlette.responses import JSONResponse
 
-_slot = threading.BoundedSemaphore(1)
+# Keep one process for shared jobs, source locks and disk-budget accounting.
+_limit = max(1, int(os.getenv("SPHEREX_PROCESSING_SLOTS", "1")))
+_slot = threading.BoundedSemaphore(_limit)
+_activity_lock = threading.Lock()
+_active = 0
 MAX_FIELD_ARCSEC = 500
 HEAVY_PATHS = frozenset({"/api/cutouts", "/api/epoch-stack", "/api/coadd",
                          "/api/epoch-coadds", "/api/wise-stack", "/api/spectra/submit"})
@@ -29,17 +33,28 @@ class Lease:
         self.slot = slot
 
     def release(self):
-        if self.slot is not None:
-            slot, self.slot = self.slot, None
-            slot.release()
+        global _active
+        with _activity_lock:
+            if self.slot is not None:
+                self.slot.release()
+                self.slot = None
+                _active -= 1
+
+
+def capacity():
+    with _activity_lock:
+        return {"active": _active, "limit": _limit if enabled() else None}
 
 
 def acquire():
+    global _active
     if not enabled():
         return Lease()
-    if not _slot.acquire(blocking=False):
-        raise HTTPException(429, "The public server is processing another request. Please retry shortly.",
-                            headers={"Retry-After": "15"})
+    with _activity_lock:
+        if not _slot.acquire(blocking=False):
+            raise HTTPException(429, "All processing slots are in use. Please retry shortly.",
+                                headers={"Retry-After": "15"})
+        _active += 1
     lease = Lease(_slot)
     try:
         cache = Path(os.environ["SPHEREX_CACHE_DIR"])

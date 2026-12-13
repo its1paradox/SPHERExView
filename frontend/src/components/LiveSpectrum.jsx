@@ -84,23 +84,31 @@ export default function LiveSpectrum({ epoch, index, cellMessage, sky, recipe, p
     image.onerror = () => URL.revokeObjectURL(url); image.src = url;
   };
   return <section className="live-spectrum" aria-label="Live aperture spectrum">
-    <div className="spectrum-heading"><div><span className="workspace-eyebrow">02 / Spectral analysis</span><h2>Aperture spectrum <span>{preview ? 'HOVER' : pinned ? 'PINNED' : 'LIVE'}</span></h2><p>{sky ? `${sky.ra.toFixed(6)}°, ${sky.dec.toFixed(6)}° ICRS · grid center · ${number(centerOffset, 3)}″ from field center · ` : ''}{points.length} exposure samples · {spectrumRelease?.toUpperCase() || 'current epoch'}{previewSubset ? ' · preview subset' : ''}</p></div>
-      <div className="spectrum-actions">{onFieldCenter && <button onClick={onFieldCenter}>Use field center</button>}<label>Aperture pixels<select aria-label="Aperture pixels" value={completeOnly ? "complete" : "usable"} onChange={e => { const complete = e.target.value === "complete"; setDisplay(d => ({ ...d, spectrumComplete: complete })); }}><option value="usable">Usable pixels (include partial)</option><option value="complete">Complete apertures only</option></select></label><label>Spectrum background<select aria-label="Spectrum background" value={subtractSky ? "annulus" : "supplied"} onChange={e => setSubtractSky(e.target.value === "annulus")}><option value="supplied">{recipe?.background === "zodi" ? "ZODI model only" : "No subtraction"}</option><option value="annulus">Also subtract local annulus</option></select></label>{pinned && <button onClick={onClearPin}>Clear spectrum pin</button>}<button aria-pressed={frequency} onClick={() => setFrequency(v => !v)}>{frequency ? 'Wavelength axis' : 'Frequency axis'}</button><button disabled={!points.length} onClick={() => save(new Blob([spectrumCsv(points, sky, recipe, epoch, subtractSky, completeOnly)], { type: 'text/csv' }), 'spherex-aperture-spectrum.csv')}>Save spectrum CSV</button><button disabled={!points.length} onClick={downloadPng}>Save spectrum PNG</button></div>
+    <div className="spectrum-heading">
+      <div className="spectrum-title"><h2>Aperture spectrum <span>{preview ? 'HOVER' : pinned ? 'PINNED' : 'LIVE'}</span></h2>
+        <p>{sky ? `${sky.ra.toFixed(6)}°, ${sky.dec.toFixed(6)}° ICRS · grid center · ${number(centerOffset, 3)}″ from field center · ` : ''}{points.length} exposure samples · {spectrumRelease?.toUpperCase() || 'current epoch'}{previewSubset ? ' · preview subset' : ''}</p>
+      </div>
+      <div className="spectrum-actions" aria-label="Spectrum actions">
+        {onFieldCenter && <button aria-label="Use field center" title="Use field center" onClick={onFieldCenter}>Center</button>}
+        {pinned && <button aria-label="Clear spectrum pin" title="Clear spectrum pin" onClick={onClearPin}>Unpin</button>}
+        <button aria-label={frequency ? 'Wavelength axis' : 'Frequency axis'} title={frequency ? 'Switch to wavelength' : 'Switch to frequency'} aria-pressed={frequency} onClick={() => setFrequency(v => !v)}>{frequency ? 'λ (µm)' : 'ν (THz)'}</button>
+        <button aria-label="Save spectrum CSV" title="Save spectrum CSV" disabled={!points.length} onClick={() => save(new Blob([spectrumCsv(points, sky, recipe, epoch, subtractSky, completeOnly)], { type: 'text/csv' }), 'spherex-aperture-spectrum.csv')}>CSV</button>
+        <button aria-label="Save spectrum PNG" title="Save spectrum PNG" disabled={!points.length} onClick={downloadPng}>PNG</button>
+      </div>
+    </div>
+    <div className="spectrum-options spectrum-filters">
+      <label>Pixels<select aria-label="Aperture pixels" value={completeOnly ? 'complete' : 'usable'} onChange={e => { const complete = e.target.value === 'complete'; setDisplay(d => ({ ...d, spectrumComplete: complete })); }}>
+        <option value="usable">Usable incl. partial</option><option value="complete">Complete only</option>
+      </select></label>
+      <label>Background<select aria-label="Spectrum background" value={subtractSky ? 'annulus' : 'supplied'} onChange={e => setSubtractSky(e.target.value === 'annulus')}>
+        <option value="supplied">{recipe?.background === 'zodi' ? 'ZODI model only' : 'No subtraction'}</option><option value="annulus">Subtract local annulus</option>
+      </select></label>
+      <label>Guide <select aria-label="Spectrum guide" title="Display only" value={guideStyle} onChange={e => { const spectrumGuide = e.target.value; setDisplay(d => ({ ...d, spectrumGuide })); }}>
+        <option value="off">Off</option><option value="spline">Robust spline</option><option value="median">Median segments</option>
+      </select></label>
+      <label className="compare-check"><input aria-label="Show measurement aperture" type="checkbox" checked={display.showAperture} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, showAperture: checked })); }} />Aperture overlay</label>
     </div>
     {!subtractSky && <div className="spectrum-availability" role="status"><strong>Local sky is included in these aperture sums.</strong> Residual background can dominate the flux and mimic spectral features.</div>}
-    <div className="spectrum-options">
-      <label>Spectrum guide (display only)
-        <select aria-label="Spectrum guide" value={guideStyle} onChange={e => {
-          const spectrumGuide = e.target.value;
-          setDisplay(d => ({ ...d, spectrumGuide }));
-        }}>
-          <option value="off">Off</option>
-          <option value="spline">Robust guidance spline</option>
-          <option value="median">Median segments</option>
-        </select>
-      </label>
-      <label className="compare-check"><input type="checkbox" checked={display.showAperture} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, showAperture: checked })); }} />Show measurement aperture</label>
-    </div>
     {guideStyle !== 'off' && points.length > 0 && !guides.length && <p className="spectrum-note">Too few complete measurements at nearby wavelengths to draw a guide.</p>}
     {(availability.partial > 0 || availability.total > availability.usable) && <div className="spectrum-availability" role="status">
       <strong>{availability.usable} of {availability.total} exposures shown{availability.partial > 0 ? ` · ${availability.partial} partial apertures (open dots)` : ''}.</strong>{' '}

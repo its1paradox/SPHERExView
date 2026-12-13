@@ -1,5 +1,6 @@
 """Bounded source and product storage with a persistent owner-scoped recipe index."""
 from contextvars import ContextVar, copy_context
+from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -22,11 +23,13 @@ router = APIRouter(prefix="/api/research", tags=["temporary result transfer"])
 current = ContextVar("research", default=None)
 view = ContextVar("library_view", default=None)
 refresh = ContextVar("library_refresh", default=False)
+launch = ContextVar("workspace_launch", default=None)
 _pins = ContextVar("source_pins", default=None)
 lock = threading.RLock()
 active = {}
 _pinned = {}
 _download_locks = {}
+_response_builds = {}
 # Single-process accounting. Every writer reserves before writing under lock.
 # Failed writes can only underestimate the remaining space until the next scan.
 _source_budget_key = None
@@ -243,15 +246,23 @@ def cached(function):
         path = workspace()
         hold(path)
         lease = None
+        pending = None
         try:
             retained = view.get()
             if retained:
                 key = library.recipe_key(function.__name__, [args, kwargs])
-                previous = library.lookup(path, 'timeline', key)
-                if previous and not refresh.get():
-                    saved = path/'responses'/(previous['product']+'.json')
-                    if saved.is_file():
-                        return retained_response(saved, previous['checked'])
+                request_key = (path, key, refresh.get())
+                with lock:
+                    previous = library.lookup(path, 'timeline', key)
+                    if previous and not refresh.get():
+                        saved = path/'responses'/(previous['product']+'.json')
+                        if saved.is_file():
+                            return retained_response(saved, previous['checked'])
+                    existing = _response_builds.get(request_key)
+                    if existing is None:
+                        pending = _response_builds[request_key] = Future()
+                if existing is not None:
+                    return retained_response(*existing.result())
             lease = hosting.acquire() if retained else None
             with source_scope():
                 result = function(*args, **kwargs)
@@ -266,12 +277,20 @@ def cached(function):
                 except BaseException:
                     saved.unlink(missing_ok=True)
                     raise
+                pending.set_result((saved, checked))
                 return retained_response(saved, checked)
             if path.exists():
                 os.utime(path, None)
                 maintain_outputs(path)
             return result
+        except BaseException as exc:
+            if pending is not None and not pending.done():
+                pending.set_exception(exc)
+            raise
         finally:
+            if pending is not None:
+                with lock:
+                    del _response_builds[request_key]
             if lease:
                 lease.release()
             release(path)
@@ -357,6 +376,8 @@ class ResearchMiddleware:
         token = current.set(path if target else None)
         view_token = view.set(field_view)
         refresh_token = refresh.set(headers.get(b'x-research-refresh') == b'1')
+        session = headers.get(b'x-workspace-launch', b'')
+        launch_token = launch.set(session if field_view and re.fullmatch(b'[0-9a-f]{32}', session) else None)
         async def private_send(message):
             if message['type'] == 'http.response.start':
                 message['headers'] = [(k,v) for k,v in message.get('headers',[]) if k.lower() != b'cache-control'] + [(b'cache-control',b'private, no-store')]
@@ -367,6 +388,7 @@ class ResearchMiddleware:
             current.reset(token)
             view.reset(view_token)
             refresh.reset(refresh_token)
+            launch.reset(launch_token)
             release(path)
 
 

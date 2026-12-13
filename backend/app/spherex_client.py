@@ -33,6 +33,9 @@ import threading
 import time
 import warnings
 from dataclasses import dataclass, asdict, field as dataclass_field
+from copy import deepcopy
+from concurrent.futures import Future
+from collections import OrderedDict
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import List, Optional
@@ -220,6 +223,44 @@ def query_sia2(
     return images
 
 
+_inventories = OrderedDict()
+_inventories_lock = threading.Lock()
+
+
+def workspace_inventory(ra, dec, radius_deg, collection, band=None):
+    """Share one unfiltered SIA response per exact cone and workspace launch."""
+    key = (research.current.get(), research.launch.get(), ra, dec, radius_deg, collection)
+    with _inventories_lock:
+        pending = _inventories.get(key)
+        first = pending is None
+        if first:
+            pending = _inventories[key] = Future()
+        _inventories.move_to_end(key)
+    if first:
+        try:
+            rows = query_sia2(ra, dec, radius_deg=radius_deg, collection=collection)
+            pending.set_result(rows)
+        except BaseException as exc:
+            pending.set_exception(exc)
+            with _inventories_lock:
+                _inventories.pop(key, None)
+            raise
+        with _inventories_lock:
+            # Large inventories are shared by concurrent readers only.
+            if len(rows) > 1024:
+                _inventories.pop(key, None)
+            for old in list(_inventories):
+                if len(_inventories) <= 8:
+                    break
+                if _inventories[old].done():
+                    del _inventories[old]
+    wanted = [s.strip().lower() for s in band.split(',') if s.strip()] if band else []
+    # Release selection records superseded products on the selected row.
+    # Give every consumer independent metadata.
+    return [deepcopy(row) for row in pending.result()
+            if not wanted or any(b in row.band.lower() for b in wanted)]
+
+
 def query_releases(ra, dec, radius_deg=0.01, survey="wide", release="all", band=None,
                    query=None):
     """Fresh discovery for every request; a failed release query is not empty coverage.
@@ -229,6 +270,8 @@ def query_releases(ra, dec, radius_deg=0.01, survey="wide", release="all", band=
     over legacy QR2, and retain superseded copies in exported provenance.
     """
     query = query or query_sia2
+    if query is query_sia2 and research.launch.get():
+        query = workspace_inventory
     images = []
     for collection in releases.collections(survey, release):
         images.extend(query(ra, dec, radius_deg=radius_deg, collection=collection, band=band))

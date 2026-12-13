@@ -79,6 +79,7 @@ export default function CombinedViewer({
   view, // full display settings (both missions)
   displaySize,
   speedMs,
+  visible = true,
   pin, // shared sky-anchored pin { ra, dec } (same one as the other panels)
   onPin,
   onSpectrum,
@@ -147,7 +148,7 @@ export default function CombinedViewer({
     [spherexFrames],
   );
 
-  const pixels = useFramePixels([frames[Math.min(index, frames.length - 1)]?.f, frames[Math.min(referenceIndex, frames.length - 1)]?.f, wiseFrames[0]]);
+  const pixels = useFramePixels(visible ? [frames[Math.min(index, frames.length - 1)]?.f, frames[Math.min(referenceIndex, frames.length - 1)]?.f, wiseFrames[0]] : []);
 
   // Contrast limits per mission (same algorithms as the panels above).
   const limits = useMemo(() => {
@@ -203,10 +204,10 @@ export default function CombinedViewer({
   }, [frames]);
 
   useEffect(() => {
-    if (!playing || pixels.loading || pixels.error || frames.length < 2) return undefined;
+    if (!visible || !playing || pixels.loading || pixels.error || frames.length < 2) return undefined;
     const t = setInterval(() => setIndex((i) => (i + 1) % frames.length), speedMs);
     return () => clearInterval(t);
-  }, [playing, frames, speedMs, pixels.loading, pixels.error]);
+  }, [visible, playing, frames, speedMs, pixels.loading, pixels.error]);
 
   useEffect(() => {
     const draw = (canvas, frameIndex) => {

@@ -91,6 +91,11 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/capacity")
+def processing_capacity():
+    return hosting.capacity()
+
+
 def _build_stack(
     ra: float,
     dec: float,
@@ -256,9 +261,10 @@ def get_wise_stack(
     band_num = 1 if band == "w1" else 2
 
     try:
+        tile = wc.get_tile(ra, dec)
         if two_band:
-            eps1 = {e["epoch"]: e for e in wc.get_epochs(ra, dec, 1)}
-            eps2 = {e["epoch"]: e for e in wc.get_epochs(ra, dec, 2)}
+            eps1 = {e["epoch"]: e for e in wc.tile_epochs(tile, 1)}
+            eps2 = {e["epoch"]: e for e in wc.tile_epochs(tile, 2)}
             # pair epochs present in both bands (like ATB's min(size1, size2))
             epochs = [
                 {
@@ -269,7 +275,7 @@ def get_wise_stack(
                 for k in sorted(set(eps1) & set(eps2))
             ]
         else:
-            epochs = wc.get_epochs(ra, dec, band_num)
+            epochs = wc.tile_epochs(tile, band_num)
     except wc.WiseCutoutError as exc:
         raise HTTPException(502, f"WiseView tiles query failed: {exc}") from exc
     except Exception as exc:
@@ -287,11 +293,11 @@ def get_wise_stack(
     def fetch_epoch(ep):
         try:
             b1 = 1 if two_band else band_num
-            fits_path = wc.download_epoch_cutout(ra, dec, size_arcsec, b1, ep["epoch"])
+            fits_path = wc.download_epoch_cutout(ra, dec, size_arcsec, b1, ep["epoch"], tile)
             data, h, w, _, wcs_dict = imaging.fits_to_array(fits_path)
             data2 = None
             if two_band:
-                fits_path2 = wc.download_epoch_cutout(ra, dec, size_arcsec, 2, ep["epoch"])
+                fits_path2 = wc.download_epoch_cutout(ra, dec, size_arcsec, 2, ep["epoch"], tile)
                 data2, h2, w2, _, _ = imaging.fits_to_array(fits_path2)
                 if (h2, w2) != (h, w):
                     log.info("WISE epoch %s: W1/W2 size mismatch, skipping", ep["epoch"])
@@ -342,6 +348,8 @@ def get_wise_stack(
         results = list(research.map_context(pool, fetch_epoch, epochs))
 
     frames = [r for r in results if r is not None]
+    if epochs and not frames:
+        raise HTTPException(502, f"WiseView listed {len(epochs)} epochs but returned no usable FITS images. Retry the archive request.")
     frames.sort(key=lambda f: f["mjd"])
     return {
         "ra": ra,

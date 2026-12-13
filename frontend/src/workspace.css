@@ -1,0 +1,8 @@
+.target-workspace-nav { display:flex; align-items:center; gap:20px; padding:0 16px; background:#0b141e; border-bottom:1px solid #334455; color:#dce7f1; font:14px/1.35 system-ui,sans-serif; }
+.target-workspace-nav a { color:#9cb7ca; text-decoration:none; }
+.target-workspace-nav [role=tablist] { display:flex; }
+.target-workspace-nav button { color:#aabfce; background:none; border:0; border-bottom:2px solid transparent; padding:10px 12px; font:inherit; cursor:pointer; }
+.target-workspace-nav button[aria-selected=true] { border-color:#81cbe5; color:white; background:#162735; }
+.target-workspace .timeline-brand, .target-workspace .compare-brand { display:none; }
+.target-workspace [role=tabpanel][hidden] { display:none; }
+@media(max-width:540px) { .target-workspace-nav { gap:8px; padding:0 6px; font-size:12px; } .target-workspace-nav button { padding:10px 6px; } }

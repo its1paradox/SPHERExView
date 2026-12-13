@@ -5,8 +5,8 @@ Image Viewer tab:
 
 - ``http://byw.tools/tiles?ra=&dec=``    -> lists time-resolved unWISE epochs
   (one per ~6 months since 2010) with their mean MJDs per band.
-- ``http://byw.tools/cutout?ra=&dec=&size=&band=&epoch=`` -> FITS cutout of a
-  single epoch coadd (size in unWISE pixels, 2.75 arcsec/px).
+- WiseView's wise-cutout API accepts the tile's native pixel position, band
+  and epoch and returns a download URL for the native unWISE FITS cutout.
 
 Gaia DR3 sources are queried once per field via the ESA Gaia TAP service and
 propagated (proper motion) to each epoch's MJD.
@@ -17,19 +17,22 @@ from __future__ import annotations
 from . import research
 
 import hashlib
+import io
 import logging
 import os
 import threading
 import time
 from typing import Dict, List
+from urllib.parse import urlsplit
 
 import numpy as np
 import requests
+from astropy.io import fits
 
 log = logging.getLogger("spherex-wiseview")
 
 TILES_URL = "http://byw.tools/tiles"
-CUTOUT_URL = "http://byw.tools/cutout"
+CUTOUT_URL = "https://moo23y1au0.execute-api.us-west-2.amazonaws.com/default/wise-cutout"
 UNWISE_PIXSCALE = 2.75  # arcsec / pixel
 MAX_SIZE_PX = 300
 
@@ -71,51 +74,70 @@ def arcsec_to_px(size_arcsec: float) -> int:
     return int(np.clip(round(size_arcsec / UNWISE_PIXSCALE), 10, MAX_SIZE_PX))
 
 
-def get_epochs(ra: float, dec: float, band: int) -> List[dict]:
-    """List time-resolved unWISE epochs at this position for band 1|2.
-
-    Returns [{"epoch": int, "mjdmean": float, "forward": int}, ...] sorted by
-    epoch number.
-    """
+def get_tile(ra, dec):
     resp = _get_with_retries(TILES_URL, {"ra": ra, "dec": dec}, "tiles service")
     if resp.status_code != 200:
         raise WiseCutoutError(f"tiles service HTTP {resp.status_code}")
     tiles = resp.json().get("tiles") or []
     if not tiles:
         raise WiseCutoutError("no unWISE tile covers this position")
-    epochs = [
+    tile = tiles[0]
+    if not tile.get("coadd_id") or not all(np.isfinite(tile[k]) for k in ("px", "py")):
+        raise WiseCutoutError("WiseView returned incomplete tile geometry")
+    return tile
+
+
+def tile_epochs(tile, band):
+    return sorted([
         {"epoch": e["epoch"], "mjdmean": e["mjdmean"], "forward": e.get("forward", 0)}
-        for e in tiles[0].get("epochs", [])
+        for e in tile.get("epochs", [])
         if e.get("band") == band
-    ]
-    epochs.sort(key=lambda e: e["epoch"])
-    log.info("byw.tools: %d W%d epochs at (%.4f, %.4f)", len(epochs), band, ra, dec)
-    return epochs
+    ], key=lambda e: e["epoch"])
 
 
-def _epoch_cache_path(ra, dec, size_arcsec, band, epoch):
+def get_epochs(ra, dec, band):
+    return tile_epochs(get_tile(ra, dec), band)
+
+
+def _epoch_cache_path(ra, dec, size_arcsec, band, epoch, tile=None):
     size_px = arcsec_to_px(size_arcsec)
-    key = hashlib.sha256(f"byw|{float(ra)!r}|{float(dec)!r}|{size_px}|{band}|{epoch}".encode()).hexdigest()
+    geometry = (tile["coadd_id"], tile["px"], tile["py"]) if tile else None
+    key = hashlib.sha256(f"wise-cutout|{geometry}|{float(ra)!r}|{float(dec)!r}|{size_px}|{band}|{epoch}".encode()).hexdigest()
     return os.path.join(research.cache_dir(CACHE_DIR), f"{key}.fits")
 
 
 @research.source_download(_epoch_cache_path)
 def download_epoch_cutout(
-    ra: float, dec: float, size_arcsec: float, band: int, epoch: int
+    ra: float, dec: float, size_arcsec: float, band: int, epoch: int, tile=None
 ) -> str:
     """Download one time-resolved epoch cutout FITS (cached). Returns path."""
     size_px = arcsec_to_px(size_arcsec)
-    path = _epoch_cache_path(ra, dec, size_arcsec, band, epoch)
+    path = _epoch_cache_path(ra, dec, size_arcsec, band, epoch, tile)
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
 
+    tile = tile or get_tile(ra, dec)
     resp = _get_with_retries(
         CUTOUT_URL,
-        {"ra": ra, "dec": dec, "size": size_px, "band": band, "epoch": epoch},
+        {"ra": ra, "dec": dec, "size": size_px, "band": band, "epoch": epoch,
+         "coadd_id": tile["coadd_id"], "px": tile["px"], "py": tile["py"], "covmap": "true"},
         f"cutout epoch={epoch}",
     )
-    if resp.status_code != 200 or len(resp.content) < 2880:
+    if resp.status_code != 200:
         raise WiseCutoutError(f"cutout HTTP {resp.status_code} for epoch={epoch}")
+    url = resp.json().get("url", "")
+    location = urlsplit(url)
+    if (location.scheme != "https" or location.hostname != "amnh-citsci-public.s3-us-west-2.amazonaws.com"
+            or not location.path.startswith("/cutouts/")):
+        raise WiseCutoutError("Invalid WiseView FITS download location")
+    resp = _get_with_retries(url, {}, "WISE FITS download")
+    if resp.status_code != 200:
+        raise WiseCutoutError(f"FITS download HTTP {resp.status_code}")
+    with fits.open(io.BytesIO(resp.content)) as hdus:
+        hdu = hdus[0]
+        if (hdu.header.get("EPOCH") != epoch or hdu.data is None or hdu.data.ndim != 2
+                or hdu.header.get("BAND", band) != band):
+            raise WiseCutoutError("WISE FITS image does not match the requested epoch and band")
 
     os.makedirs(research.cache_dir(CACHE_DIR), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"

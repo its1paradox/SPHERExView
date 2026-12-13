@@ -1,3 +1,4 @@
+import { useTimelineProduct } from './lib/timelineProducts.js';
 import { fetchApi } from './lib/api';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ControlPanel, { parseCoords } from './components/ControlPanel.jsx';
@@ -136,21 +137,32 @@ export function openBlinkTab(ra, dec, fov, survey, limit, release = 'all') {
   window.open(`blink.html#${params}`, '_blank', 'noopener');
 }
 
-export default function App() {
+function wiseProduct(body) {
+  return { frames: body.frames.map(f => toFrame({ ...f, markers: f.gaia_markers,
+    label: f.band + ' epoch ' + f.epoch, sublabel: f.datetime_utc?.slice(0, 10) || '' })),
+    message: 'WISE: ' + body.count + ' epochs' + (body.n_exposures_skipped ? ' · ' + body.n_exposures_skipped + ' unavailable' : '') };
+}
+
+function exposureProduct(body) {
+  return { frames: body.cutouts.map(c => toFrame({ ...c, label: c.metadata.band || 'SPHEREx',
+    sublabel: c.metadata.datetime_utc?.slice(0, 16).replace('T', ' ') || '' })),
+    message: 'SPHEREx: ' + body.count + ' frames',
+    details: { attempted: body.n_attempted ?? body.n_inventory, available: body.count,
+      skipped: body.n_exposures_skipped || 0, omissions: body.omissions || [] } };
+}
+
+const NO_FRAMES = [];
+
+export default function App({ visible = true, initialHash = window.location.hash, onViewHash, onTarget, onSpectrum = openApertureExplorer } = {}) {
   // Query form + display settings restore from the URL hash (WiseView-style
   // shareable links), and every later change is written back to it.
-  const initial = useMemo(() => parseHash(window.location.hash), []);
-  const [spherexFrames, setSpherexFrames] = useState([]);
-  const [wiseFrames, setWiseFrames] = useState([]);
+  const initial = useMemo(() => parseHash(initialHash), []);
   // Epoch coadds for the combined timeline (lazy, cached per recipe).
   const [combinedCoadds, setCombinedCoadds] = useState([]);
   const [combinedCoaddStatus, setCombinedCoaddStatus] = useState(null);
   const combinedCoaddKey = useRef(null);
   const combinedCoaddAbort = useRef(null);
-  const wiseMatchAbort = useRef(null);
-  const [status, setStatus] = useState(null);
   const [processing, setProcessing] = useState({});
-  const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [form, setForm] = useState(initial.form);
   const [coordsError, setCoordsError] = useState(null);
@@ -174,7 +186,9 @@ export default function App() {
 
   // Keep the address bar in sync so the current view is always shareable.
   useEffect(() => {
-    window.history.replaceState(null, '', buildHash(form, view));
+    const hash = buildHash(form, view);
+    if (onViewHash) onViewHash(hash);
+    else window.history.replaceState(null, '', hash);
   }, [form, view]);
 
   // Coadd modes are fetched lazily and cached by the full scientific recipe.
@@ -287,41 +301,21 @@ export default function App() {
     view.combinedLongDetectors,
   ]);
 
-  // The matched product is a full color handoff, not W2 grayscale followed
-  // by D4+D6 color. Fetch W1+W2 epochs automatically when this mode is used.
-  useEffect(() => {
-    if (!queried || loading || !view.showCombined || view.combinedMode !== 'wise') return;
-    const controller = new AbortController();
-    wiseMatchAbort.current = controller;
-    const params = new URLSearchParams({
-      ra: queried.ra,
-      dec: queried.dec,
-      size_arcsec: queried.fov,
-      band: 'w1w2',
-      gaia: 'true',
-    });
-    fetchApi(`/api/wise-stack?${params}`, { signal: controller.signal })
-      .then((r) =>
-        r.ok ? r.json() : r.json().then((b) => Promise.reject(new Error(b.detail || r.statusText))),
-      )
-      .then((d) => {
-        if (controller.signal.aborted) return;
-        setWiseFrames(
-          d.frames.map((f) =>
-            toFrame({
-              ...f,
-              markers: f.gaia_markers,
-              label: `${f.band} epoch ${f.epoch}`,
-              sublabel: f.datetime_utc ? f.datetime_utc.slice(0, 10) : '',
-            }),
-          ),
-        );
-      })
-      .catch((err) => {
-        if (err.name !== 'AbortError') setCombinedCoaddStatus(`WISE W1+W2 fetch failed: ${err.message}`);
-      });
-    return () => controller.abort();
-  }, [queried, loading, view.showCombined, view.combinedMode]);
+  const rawNeeded = view.showSpherex || (view.showCombined && view.combinedMode === 'exposures');
+  const wiseBand = view.showCombined && view.combinedMode === 'wise' ? 'w1w2' : queried?.wiseBand;
+  const wiseUrl = queried && '/api/wise-stack?' + new URLSearchParams({ ra: queried.ra, dec: queried.dec,
+    size_arcsec: queried.fov, band: wiseBand, gaia: 'true' });
+  const rawUrl = queried && '/api/epoch-stack?' + new URLSearchParams({ ra: queried.ra, dec: queried.dec,
+    radius_arcsec: queried.fov / 2, survey: queried.survey, release: queried.release,
+    ...(queried.band ? { band: queried.band } : {}) });
+  const wise = useTimelineProduct(queried, wiseUrl, view.showWise || view.showCombined, wiseProduct);
+  const individual = useTimelineProduct(queried, rawUrl, rawNeeded, exposureProduct);
+  const wiseFrames = wise?.frames || NO_FRAMES, spherexFrames = individual?.frames || NO_FRAMES;
+  const status = queried && [
+    (view.showWise || view.showCombined) && (wise?.message || (wise?.error ? 'WISE: ' + wise.error : 'Loading WISE epochs…')),
+    rawNeeded && (individual?.message || (individual?.error ? 'SPHEREx: ' + individual.error : 'Loading SPHEREx exposures…')),
+  ].filter(Boolean).join(' · ');
+  const processingDetails = individual?.details ? { ...processing, individualFrames: individual.details } : processing;
 
   const search = async ({ ra, dec, fov, survey, release = 'all', band, limit, wiseBand }) => {
     setLoading(true);
@@ -332,16 +326,11 @@ export default function App() {
         coords: `${ra} ${dec}`, fov: String(fov), survey, release, wiseBand, bands: band ? band.split(',') : [] }, view));
     }
     catch (e) { setHistoryError(`History unavailable: ${e.message}`); setLoading(false); return; }
-    setError(null);
     setProcessing({});
-    setStatus('Querying SPHEREx + WiseView\u2026 processing all observations in batches; large fields can take several minutes.');
-    setSpherexFrames([]);
-    setWiseFrames([]);
     setCombinedCoadds([]);
     setCombinedCoaddStatus(null);
     combinedCoaddKey.current = null;
     combinedCoaddAbort.current?.abort();
-    wiseMatchAbort.current?.abort();
     setPin(null); // shared pin belongs to the previous field
     setQueried({
       ra: parseFloat(ra),
@@ -353,85 +342,7 @@ export default function App() {
       wiseBand,
     });
 
-    const sxParams = new URLSearchParams({
-      ra,
-      dec,
-      radius_arcsec: fov / 2,
-      survey,
-      release,
-    });
-    if (band) sxParams.set('band', band);
-    const wiseParams = new URLSearchParams({
-      ra,
-      dec,
-      size_arcsec: fov,
-      band: wiseBand,
-      gaia: 'true',
-    });
-
-    try {
-      const [sxRes, wiseRes] = await Promise.allSettled([
-        fetchApi(`/api/epoch-stack?${sxParams}`).then((r) =>
-          r.ok ? r.json() : r.json().then((b) => Promise.reject(new Error(b.detail || r.statusText))),
-        ),
-        fetchApi(`/api/wise-stack?${wiseParams}`).then((r) =>
-          r.ok ? r.json() : r.json().then((b) => Promise.reject(new Error(b.detail || r.statusText))),
-        ),
-      ]);
-
-      const messages = [];
-      if (sxRes.status === 'fulfilled') {
-        const d = sxRes.value;
-        setProcessing(previous => ({ ...previous, individualFrames: {
-          attempted: d.n_attempted ?? d.n_inventory, available: d.count,
-          skipped: d.n_exposures_skipped || 0, omissions: d.omissions || [],
-        } }));
-        setSpherexFrames(
-          d.cutouts.map((c) =>
-            toFrame({
-              ...c,
-              label: c.metadata.band || 'SPHEREx',
-              sublabel: c.metadata.datetime_utc
-                ? `${c.metadata.datetime_utc.slice(0, 10)} ${c.metadata.datetime_utc.slice(11, 16)} UT`
-                : '',
-            }),
-          ),
-        );
-        messages.push(
-          `SPHEREx: ${d.count} frames` +
-            (d.n_exposures_skipped ? ` (${d.n_exposures_skipped} unavailable or excluded; see processing details)` : ' · all observations processed'),
-        );
-      } else {
-        messages.push(`SPHEREx failed: ${sxRes.reason.message}`);
-      }
-
-      if (wiseRes.status === 'fulfilled') {
-        const d = wiseRes.value;
-        setWiseFrames(
-          d.frames.map((f) =>
-            toFrame({
-              ...f,
-              markers: f.gaia_markers,
-              label: `${f.band} epoch ${f.epoch}`,
-              sublabel: f.datetime_utc ? f.datetime_utc.slice(0, 10) : '',
-            }),
-          ),
-        );
-        messages.push(`WISE: ${d.count} epochs (${d.frames[0]?.datetime_utc?.slice(0, 4)}\u2013${d.frames.at(-1)?.datetime_utc?.slice(0, 4)})`);
-      } else {
-        messages.push(`WISE failed: ${wiseRes.reason.message}`);
-      }
-
-      setStatus(messages.join(' \u00b7 '));
-      if (sxRes.status === 'rejected' || wiseRes.status === 'rejected') {
-        setError([sxRes, wiseRes].filter(r => r.status === 'rejected').map(r => r.reason.message).join(' · '));
-      }
-    } catch (err) {
-      setError(err.message);
-      setStatus(null);
-    } finally {
-      setLoading(false);
-    }
+    setLoading(false);
   };
 
   // A URL that names a target (#ra=..&dec=..) fetches it on load.
@@ -462,6 +373,7 @@ export default function App() {
       setCoordsError('Enter RA and Dec in decimal degrees, e.g. 11.889632 28.089606');
       return;
     }
+    if (onTarget?.({ ...coords, fov: form.fov, survey: form.survey, release: form.release }, buildHash(form, view))) return;
     setCoordsError(null);
     setSettingsSection(null);
     search({ ...coords, fov: Number(form.fov), survey: form.survey,
@@ -483,7 +395,6 @@ export default function App() {
             } catch (e) { setHistoryError(e.message); }
           }}>SPHERExView · Library</a>
           <h1>WISE → SPHEREx</h1>
-          <p className="subtitle">One sky field. Two missions. A continuous timeline.</p>
         </div>
         <span className="timeline-tag">DR1 + QR3 · ICRS</span>
         <nav className="timeline-workspace-actions" aria-label="Viewer controls"><button onClick={() => setSettingsSection('target')}>Target &amp; images</button><button onClick={() => setSettingsSection('timeline')}>Timeline recipe</button><button onClick={() => setSettingsSection('display')}>Display settings</button></nav>
@@ -535,7 +446,7 @@ export default function App() {
                   setCoordsError('Enter RA and Dec in decimal degrees, e.g. 11.889632 28.089606');
                   return;
                 }
-                openApertureExplorer(coords.ra, coords.dec, form.fov, form.survey, form.release);
+                onSpectrum(coords.ra, coords.dec, form.fov, form.survey, form.release);
               }}>
                 Detector &amp; spectrum explorer
               </button>
@@ -543,24 +454,26 @@ export default function App() {
           </div>
           <div className="timeline-status" role="status">
             {loading && <span className="timeline-spinner" aria-hidden="true" />}
-            {status || 'Choose a sky position and fetch images to begin.'}
+            {status || (queried ? 'Field loaded.' : 'Choose a sky position and fetch images to begin.')}
           </div>
-          {Object.keys(processing).length > 0 && <details className="processing-details">
+          {Object.keys(processingDetails).length > 0 && <details className="processing-details">
             <summary>Observation processing details</summary>
             <p>All discovered observations matching the selected release and channels are attempted. Download failures, missing metadata and no-overlap exclusions are listed below. Channel thresholds and quality masks still apply.</p>
-            <pre>{JSON.stringify(processing, null, 2)}</pre>
+            <pre>{JSON.stringify(processingDetails, null, 2)}</pre>
           </details>}
-          {error && <p className="status error" role="alert">{error}</p>}
+          {(wise?.error || (rawNeeded && individual?.error)) && <p className="status error" role="alert">
+            {[wise?.error, rawNeeded && individual?.error].filter(Boolean).join(' · ')}
+          </p>}
           {coordsError && <p className="status error" role="alert">{coordsError}</p>}
           {view.showCombined && (
             <div className="timeline-primary" aria-label="Combined timeline view">
               {view.combinedMode !== 'exposures' && combinedCoaddStatus && (
                 <p className="status coadd-note" role="status">{combinedCoaddStatus}</p>
               )}
-              {queried &&
-                (view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds).length > 0 &&
-                wiseFrames.length > 0 ? (
+              {queried && ((view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds).length > 0 ||
+                wiseFrames.length > 0) ? (
                   <CombinedViewer
+                    visible={visible}
                     wiseFrames={wiseFrames}
                     spherexFrames={view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds}
                     target={queried}
@@ -570,7 +483,7 @@ export default function App() {
                     speedMs={view.speedMs}
                     pin={pin}
                     onPin={setPin}
-                    onSpectrum={(ra, dec) => openApertureExplorer(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
+                    onSpectrum={(ra, dec) => onSpectrum(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
                   />
                 ) : (
                   <section className="panel viewer combined-viewer timeline-empty">
@@ -594,6 +507,7 @@ export default function App() {
             {view.showSpherex && spherexFrames.length > 0 && (
               <FrameViewer
                 title="SPHEREx"
+                visible={visible}
                 frames={spherexFrames}
                 render={{
                   mode: view.sxScaleMode,
@@ -612,7 +526,7 @@ export default function App() {
                 allowPin
                 pin={pin}
                 onPin={setPin}
-                onSpectrum={(ra, dec) => openApertureExplorer(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
+                onSpectrum={(ra, dec) => onSpectrum(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
                 outerOnly={view.sxOuter}
                 outerControls
               />
@@ -620,6 +534,7 @@ export default function App() {
             {view.showWise && wiseFrames.length > 0 && (
               <FrameViewer
                 title="WISE (WiseView epochs)"
+                visible={visible}
                 frames={wiseFrames}
                 render={{
                   mode: 'atb',
@@ -637,7 +552,7 @@ export default function App() {
                 allowPin
                 pin={pin}
                 onPin={setPin}
-                onSpectrum={(ra, dec) => openApertureExplorer(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
+                onSpectrum={(ra, dec) => onSpectrum(ra, dec, queried?.fov ?? form.fov, queried?.survey ?? form.survey, queried?.release ?? form.release)}
               />
             )}
           </div>

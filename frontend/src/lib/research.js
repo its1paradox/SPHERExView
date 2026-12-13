@@ -1,3 +1,4 @@
+import { workspaceLink } from './workspace.js';
 // The browser keeps view state and can still reopen older offline snapshots.
 const KEY = 'spherex.transfer.key.v2';
 const DB = 'spherex-research-v2';
@@ -8,6 +9,7 @@ const jobs = new Map();
 const refreshed = new Set();
 const refreshTool=typeof window==='undefined'?null:new URLSearchParams(window.location.hash.slice(1)).get('refresh');
 const randomId=()=>Array.from(window.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+let launchId;
 const request = r => new Promise((resolve, reject) => { r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
 const storageError = e => new Error(e?.name === 'QuotaExceededError'
   ? 'Device storage is full. Previous saved results are intact. Free space in your research library and retry.'
@@ -168,7 +170,11 @@ export async function researchRequest(path='',options={}) {
   const [id,action]=path.slice(1).split('/');
   if (action?.startsWith('refresh?')) {
     const tool=new URLSearchParams(action.split('?')[1]).get('tool');
-    return changeTarget(id,t=>{t.tools[tool]={...t.tools[tool],refresh_at:Date.now()/1000,status:'refresh requested'};});
+    return changeTarget(id,t=>{
+      for (const name of tool === 'all' ? ['timeline', 'detectors'] : [tool]) {
+        t.tools[name] = {...t.tools[name], refresh_at:Date.now()/1000, status:'refresh requested'};
+      }
+    });
   }
   if(options.method==='DELETE') {
     const row=await get('targets',id);
@@ -191,11 +197,7 @@ export async function researchRequest(path='',options={}) {
   throw new Error('Unknown local library operation.');
 }
 export async function persistResearch() { return await window.navigator.storage?.persist?.() || false; }
-export function targetLink(target,tool) {
-  const params=new URLSearchParams(target.tools?.[tool]?.hash?.slice(1) || new URLSearchParams({ra:target.ra,dec:target.dec,size:target.size,survey:target.survey,release:target.release}));
-  params.delete('result');params.delete('refresh');
-  return `${tool==='timeline'?'timeline.html':'compare.html'}#${params}`;
-}
+export const targetLink = workspaceLink;
 export function formatBytes(bytes) {
   if(!bytes)return '0 B';const unit=Math.min(3,Math.floor(Math.log(bytes)/Math.log(1024)));
   return `${(bytes/1024**unit).toFixed(unit?1:0)} ${['B','KiB','MiB','GiB'][unit]}`;
@@ -267,21 +269,26 @@ export async function localResearchFetch(url,options,network) {
   else if(science && (parsed.pathname!=='/api/wise-stack' || !target))target=await ensureTarget(Object.fromEntries(parsed.searchParams));
   if(!target)return network(url,options);
   const headers=new Headers(options?.headers); headers.set('X-Research-Key',browserKey());headers.set('X-Research-Target',target.id);
+  if (window.location.pathname.endsWith('/workspace.html')) headers.set('X-Workspace-Launch', launchId ||= randomId());
   const scoped={...options,headers};
   if (/^\/api\/detector-comparison\/[a-f0-9]+\/spectra\/\d+\/cell\/\d+$/.test(parsed.pathname)) return network(url,scoped);
   const tool=parsed.pathname.startsWith('/api/detector-comparison')?'detectors':'timeline';
   const key=`${target.id}|${recipe ? recipeKey(recipe) : canonical(url)}`;
   if(recipe || science || parsed.pathname.endsWith('/result')) {
     headers.set('X-Research-View',JSON.stringify({...targetSpec(target),hash:target.tools[tool]?.hash || ''}));
-    if(options?.cache==='reload' || (refreshTool===tool && !refreshed.has(key))) headers.set('X-Research-Refresh','1');
+    if(options?.cache==='reload' || ((refreshTool === 'all' || refreshTool === tool) && !refreshed.has(key))) headers.set('X-Research-Refresh','1');
   }
   const prior=await get('results',key);
   const pendingRecipe=recipe && target.tools.detectors?.pending;
   const newerJob=pendingRecipe?.key===key && pendingRecipe.started>(prior?.created || 0);
   const superseded = prior && target.tools[tool]?.serverRecipes?.[key] >= prior.created;
-  if(prior && !superseded && !newerJob && (!(refreshTool===tool || options?.cache==='reload') || prior.created>=(target.tools[tool]?.refresh_at || 0))) {
+  if(prior && !superseded && !newerJob && (!((refreshTool === 'all' || refreshTool === tool) || options?.cache==='reload') || prior.created>=(target.tools[tool]?.refresh_at || 0))) {
     if(recipe)return Response.json({job_id:prior.jobId,status:'saved'});
-    return responseOf(prior);
+    const saved = await responseOf(prior);
+    if (parsed.pathname !== '/api/wise-stack') return saved;
+    const stack = await saved.clone().json();
+    // Older releases persisted total upstream cutout failure as an empty stack.
+    if (stack.count !== 0 || !stack.n_exposures_skipped) return saved;
   }
   if(method==='GET' && !science) {
     const own=await all('results',target.id);

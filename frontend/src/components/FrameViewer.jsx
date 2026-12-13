@@ -50,6 +50,7 @@ export default function FrameViewer({
   render,
   displaySize,
   speedMs,
+  visible = true,
   showMarkers,
   hoverSky,
   onHoverSky,
@@ -103,7 +104,7 @@ export default function FrameViewer({
   const rawScale = displaySize / Math.max(maxW, maxH);
   const scale = rawScale >= 1 ? Math.round(rawScale) : rawScale;
 
-  const pixels = useFramePixels([frames[Math.min(index, frames.length - 1)], frames[0]]);
+  const pixels = useFramePixels(visible ? [frames[Math.min(index, frames.length - 1)], frames[0]] : []);
 
   // Contrast limits, recomputed when the mode/sliders change.
   const limits = useMemo(() => {
@@ -149,10 +150,10 @@ export default function FrameViewer({
 
   // Blink loop.
   useEffect(() => {
-    if (!playing || pixels.loading || pixels.error || frames.length < 2) return undefined;
+    if (!visible || !playing || pixels.loading || pixels.error || frames.length < 2) return undefined;
     const t = setInterval(() => setIndex((i) => (i + 1) % frames.length), speedMs);
     return () => clearInterval(t);
-  }, [playing, frames, speedMs, pixels.loading, pixels.error]);
+  }, [visible, playing, frames, speedMs, pixels.loading, pixels.error]);
 
   // Draw current frame.
   useEffect(() => {

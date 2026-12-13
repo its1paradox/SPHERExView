@@ -28,9 +28,10 @@ async function settle(check) {
   assert.fail('The expected React state did not appear');
 }
 
-async function mount(hash = '', responseOverride) {
+async function mount(hash = '', responseOverride, workspace = false) {
+  const file = workspace ? 'workspace' : 'timeline';
   const dom = new JSDOM('<!doctype html><div id="root"></div>', {
-    url: `http://localhost/timeline.html${hash}`, runScripts: 'outside-only', pretendToBeVisual: true,
+    url: `http://localhost/${file}.html${hash}`, runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, requests = [], opened = [], errors = [], copied = [];
   localWindow(w);
@@ -60,18 +61,47 @@ async function mount(hash = '', responseOverride) {
           short_channel: { detectors: [4], n_exposures: 2, sky_sigma_mjy_sr: 1 },
           long_channel: { detectors: [6], n_exposures: 2, sky_sigma_mjy_sr: 1 },
         } })) };
-    } else if (parsed.pathname.startsWith('/static/cutouts/')) result = {data_b64: data};
+    } else if (parsed.pathname === '/api/detector-comparison') result = {job_id: 'a'.repeat(32), status:'queued'};
+    else if (parsed.pathname === '/api/detector-comparison/' + 'a'.repeat(32)) result = {status:'cancelled', message:'Fixture job ended'};
+    else if (parsed.pathname.startsWith('/static/cutouts/')) result = {data_b64: data};
     else throw new Error(`Unexpected request: ${url}`);
     if (responseOverride) result = responseOverride(parsed, result);
     return Response.json(structuredClone(result));
   };
-  vm.runInContext((await compiled).outputFiles[0].text, dom.getInternalVMContext());
+  const bundle = workspace ? await build({entryPoints:['src/workspace.jsx'], bundle:true, format:'iife',
+    jsx:'automatic',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}}) : await compiled;
+  vm.runInContext(bundle.outputFiles[0].text, dom.getInternalVMContext());
   await settle(() => w.document.querySelector('.panel-switch'));
   const q = selector => w.document.querySelector(selector);
   const button = name => [...w.document.querySelectorAll('button')].find(b => b.textContent.trim() === name);
   const toggle = name => [...w.document.querySelectorAll('.panel-switch label')].find(l => l.textContent.trim() === name).querySelector('input').click();
   return { dom, w, q, button, toggle, requests, opened, errors, copied };
 }
+
+test('one target opens both views and switching tabs reuses the loaded timeline', async () => {
+  const app = await mount('#ra=10&dec=-5&size=120&survey=wide&release=all', undefined, true);
+  try {
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
+    await settle(() => app.requests.includes('/api/detector-comparison/' + 'a'.repeat(32)));
+    const queries = () => app.requests.filter(url => /^\/api\/(epoch-coadds\?|wise-stack\?|detector-comparison$|epoch-stack\?)/.test(url));
+    const initial = queries();
+    assert.equal(initial.length, 3);
+    for (const url of initial.filter(u => u.includes('?'))) {
+      const params = new URL(url, 'http://localhost').searchParams;
+      assert.equal(params.get('ra'), '10');
+      assert.equal(params.get('dec'), '-5');
+    }
+    app.q('#tab-detectors').click();
+    await settle(() => app.q('#view-timeline').hidden);
+    const frame = app.q('[aria-label="Timeline frame"]').value;
+    await new Promise(resolve => setTimeout(resolve, 750));
+    assert.equal(app.q('[aria-label="Timeline frame"]').value, frame);
+    app.q('#tab-timeline').click();
+    await settle(() => !app.q('#view-timeline').hidden);
+    assert.deepEqual(queries(), initial);
+    assert.deepEqual(app.errors, []);
+  } finally { app.dom.window.close(); }
+});
 
 test('timeline defaults and explicit bookmark panel choices survive URL round trips', () => {
   assert.equal(DEFAULT_VIEW.showCombined, true);
@@ -95,7 +125,7 @@ test('timeline defaults and explicit bookmark panel choices survive URL round tr
 test('settings preserve the loaded timeline, restore focus and keep hidden controls out of the active section', async () => {
   const app = await mount('#ra=10&dec=-5&cmode=exposures');
   try {
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     app.q('[aria-label="Next timeline frame"]').click();
     await settle(() => app.q('[aria-label="Timeline frame"]').value === '1');
     app.button('Use current as reference').click();
@@ -147,9 +177,9 @@ test('a fresh launch shows the timeline tile with mission panels and their contr
       assert.ok(app.opened.at(-1)[0].startsWith(path + '#'));
     }
     app.button('Fetch images').click();
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     const queries = app.requests.map(u => new URL(u, 'http://localhost'));
-    assert.equal(queries.find(u => u.pathname === '/api/epoch-stack').searchParams.get('limit'), null);
+    assert.equal(queries.filter(u => u.pathname === '/api/epoch-stack').length, 0, 'Unused raw exposures stay deferred');
     assert.ok(queries.filter(u => u.pathname === '/api/wise-stack').every(u => u.searchParams.get('band') === 'w1w2'));
     const coadd = queries.find(u => u.pathname === '/api/epoch-coadds');
     assert.equal(coadd.searchParams.get('band'), 'SPHEREx-D6');
@@ -191,14 +221,14 @@ test('persistent target bar edits the shared draft and submits the current coord
     assert.equal(bar.querySelector('input[type="number"]').value, '90');
     assert.equal(app.requests.length, 0, 'Editing the draft must not fetch until submitted');
     bar.requestSubmit();
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     const queries = app.requests.map(url => new URL(url, 'http://localhost'));
     for (const query of queries) {
       assert.equal(query.searchParams.get('ra'), '12.5');
       assert.equal(query.searchParams.get('dec'), '-8.25');
       assert.equal(query.searchParams.get(query.pathname === '/api/wise-stack' ? 'size_arcsec' : 'radius_arcsec'), query.pathname === '/api/wise-stack' ? '90' : '45');
     }
-    assert.equal(queries.filter(u => u.pathname === '/api/epoch-stack').length, 1);
+    assert.equal(queries.filter(u => u.pathname === '/api/epoch-stack').length, 0);
     assert.equal(queries.filter(u => u.pathname === '/api/wise-stack').length, 1, 'Matched-color mode reuses the same W1+W2 local recipe');
     assert.equal(new URLSearchParams(app.w.location.hash.slice(1)).get('size'), '90');
     app.toggle('Combined timeline');
@@ -213,10 +243,12 @@ for (const release of ['dr1', 'qr3']) {
   test(`${release.toUpperCase()} selection reaches image queries and all auxiliary tools`, async () => {
     const app = await mount(`#ra=10&dec=-5&release=${release}`);
     try {
-      await settle(() => app.q('.combined-viewer canvas'));
+      await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
       const queries = app.requests.map(u => new URL(u, 'http://localhost'));
+      app.toggle('SPHEREx panel');
+      await settle(() => app.requests.some(u => u.startsWith('/api/epoch-stack')));
       for (const path of ['/api/epoch-stack', '/api/epoch-coadds']) {
-        assert.equal(queries.find(u => u.pathname === path).searchParams.get('release'), release);
+        assert.equal(new URL(app.requests.find(u => u.startsWith(path)), 'http://localhost').searchParams.get('release'), release);
       }
       for (const name of ['Epoch blink sequence', 'Detector & spectrum explorer']) {
         app.button(name).click();
@@ -230,7 +262,7 @@ for (const release of ['dr1', 'qr3']) {
 test('a legacy QR2 bookmark stays explicit instead of silently selecting current data', async () => {
   const app = await mount('#ra=10&dec=-5&release=qr2');
   try {
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     const option = app.w.document.querySelector('option[value="qr2"]');
     assert.ok(option.selected && option.disabled);
     assert.match(option.textContent, /retired/);
@@ -244,7 +276,7 @@ test('a legacy QR2 bookmark stays explicit instead of silently selecting current
 test('hidden panels still supply the timeline; toggles retain playback, settings and shared pins', async () => {
   const app = await mount('#ra=10&dec=-5&cmode=exposures&speed=1200');
   try {
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     assert.equal(app.requests.filter(u => u.startsWith('/api/epoch-stack')).length, 1);
     assert.equal(app.requests.filter(u => u.startsWith('/api/wise-stack')).length, 1);
     assert.equal(app.w.document.querySelectorAll('canvas').length, 2);
@@ -304,7 +336,7 @@ test('hidden panels still supply the timeline; toggles retain playback, settings
 test('all coadd modes and scientific recipe parameters remain available with individual panels hidden', async () => {
   const app = await mount('#ra=10&dec=-5&cmode=d6&speed=1200&cmonths=3&climit=87&cbg=none&csigma=3&citers=1&cminexp=2&cpix=6.2&cresample=nearest');
   try {
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent.endsWith('/4'));
     const first = new URL(app.requests.find(u => u.startsWith('/api/epoch-coadds')), 'http://localhost');
     assert.equal(first.searchParams.get('limit'), null, 'Legacy coadd cap must not survive');
     for (const [key, value] of Object.entries({ band: 'SPHEREx-D6', ref: 'none', bin_months: '3', background: 'none', sigma: '3', maxiters: '1', min_channel_exposures: '2', pixscale_arcsec: '6.2', resampling: 'nearest' })) {
@@ -333,7 +365,8 @@ test('all coadd modes and scientific recipe parameters remain available with ind
 test('a missing mission leaves a useful timeline message and available individual frames', async () => {
   const app = await mount('#ra=10&dec=-5&cmode=exposures', (url, result) => url.pathname === '/api/wise-stack' ? { count: 0, frames: [] } : result);
   try {
-    await settle(() => app.q('.timeline-placeholder h3')?.textContent === 'No combined timeline available');
+    await settle(() => app.q('.mission-tag')?.textContent === 'SPHEREx');
+    assert.match(app.q('.timeline-status').textContent, /WISE: 0 epochs/);
     app.toggle('SPHEREx panel');
     await settle(() => app.q('.viewer-row canvas'));
     assert.equal(app.requests.length, 2);
@@ -351,7 +384,7 @@ test('all 1007 frames are saved locally and decoded pixels remain bounded', asyn
         metadata:{...raw[0].metadata,mjd_mid:61000+i}}))};
   });
   try {
-    await settle(() => app.q('.combined-viewer canvas'));
+    await settle(() => app.q('[aria-label="Timeline frame"]')?.max === '1008');
     assert.match(app.q('.processing-details').textContent, /download failed/);
     assert.equal(app.requests.filter(u => u.startsWith('/static/')).length,1007,'Every frame is saved locally before publishing the snapshot');
     // Let the initial frame-set effect reset playback before scrubbing.

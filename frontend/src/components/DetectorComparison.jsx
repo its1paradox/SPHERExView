@@ -178,9 +178,9 @@ function Tile({ tile, values, result, display, setDisplay, limits, pin, setPin, 
   </article>;
 }
 
-export default function DetectorComparison() {
-  const initial = useRef(readState(window.location.hash)).current;
-  const savedResult = useRef(new URLSearchParams(window.location.hash.slice(1)).get('result')).current;
+export default function DetectorComparison({ visible = true, initialHash = window.location.hash, onViewHash, onTarget, requestedPin } = {}) {
+  const initial = useRef(readState(initialHash)).current;
+  const savedResult = useRef(new URLSearchParams(initialHash.slice(1)).get('result')).current;
   const [form, setForm] = useState(initial.form), [display, setDisplay] = useState(initial.display);
   const [result, setResult] = useState(null), [resultForm, setResultForm] = useState(null);
   const [epoch, setEpoch] = useState(initial.epoch), [pin, setPin] = useState(initial.pin), [hover, setHover] = useState(null);
@@ -219,6 +219,7 @@ export default function DetectorComparison() {
     event?.preventDefault();
     let recipe;
     try { recipe = recipeFromForm(form); } catch (e) { setError(e.message); return; }
+    if (event && onTarget?.(recipe, stateHash(form, display, 0, null))) return;
     setSettingsSection(null);
     const snapshot = structuredClone(form), current = ++generation.current;
     setBusy(true); setPlaying(false); setError(''); setStatus('Starting comparison…');
@@ -276,13 +277,21 @@ export default function DetectorComparison() {
     return () => { mounted.current = false; generation.current++; };
   }, []);
 
-  useEffect(() => { window.history.replaceState(null, '', stateHash(resultForm || form, display, epoch, pin) + ((resultJobId || savedResult) ? `&result=${encodeURIComponent(resultJobId || savedResult)}` : '')); }, [form, resultForm, display, epoch, pin, resultJobId]);
+  useEffect(() => {
+    const hash = stateHash(resultForm || form, display, epoch, pin);
+    if (onViewHash) onViewHash(hash);
+    else window.history.replaceState(null, '', hash + ((resultJobId || savedResult) ? `&result=${encodeURIComponent(resultJobId || savedResult)}` : ''));
+  }, [form, resultForm, display, epoch, pin, resultJobId]);
+  useEffect(() => {
+    if (requestedPin) { setPin(requestedPin); setHover(null); }
+  }, [requestedPin]);
   const eligible = useMemo(() => result ? result.epochs.map((e, i) => !completeOnly || e.complete_six ? i : -1).filter(i => i >= 0) : [], [result, completeOnly]);
   const currentEpoch = result?.epochs[epoch];
   const next = delta => setEpoch(k => eligible.length ? eligible[(Math.max(0, eligible.indexOf(k)) + delta + eligible.length) % eligible.length] : k);
   useEffect(() => { if (eligible.length && !eligible.includes(epoch)) setEpoch(eligible[0]); if (!eligible.length) setPlaying(false); }, [eligible, epoch]);
-  useEffect(() => { if (!playing || eligible.length < 2) return; const timer = setInterval(() => next(1), speed); return () => clearInterval(timer); }, [playing, speed, eligible]);
+  useEffect(() => { if (!visible || !playing || eligible.length < 2) return; const timer = setInterval(() => next(1), speed); return () => clearInterval(timer); }, [visible, playing, speed, eligible]);
   useEffect(() => {
+    if (!visible) return;
     const key = event => {
       if (settingsSection || event.defaultPrevented || ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(event.target.tagName) || event.ctrlKey || event.metaKey || event.altKey) return;
       if (expanded && (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.code === 'Space')) return;
@@ -293,7 +302,7 @@ export default function DetectorComparison() {
       if (event.key === '0') { event.preventDefault(); setDisplay(v => ({ ...v, zoom: 1, panX: 0, panY: 0 })); }
     };
     document.addEventListener('keydown', key); return () => document.removeEventListener('keydown', key);
-  }, [eligible, expanded, settingsSection]);
+  }, [visible, eligible, expanded, settingsSection]);
   const layers = useMemo(() => result?.epochs.map(e => e.tiles.map(t => layerArray(t, display.layer))) || [], [result, display.layer]);
   const automatic = useMemo(() => pooledLimits(layers.flat(), display.layer), [layers, display.layer]);
   const lo = display.vmin === '' ? automatic[0] : Number(display.vmin), hi = display.vmax === '' ? automatic[1] : Number(display.vmax);
