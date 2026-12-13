@@ -33,7 +33,7 @@ from astropy.io import fits
 
 from . import coadd as cx
 from . import releases
-from . import hosting
+from . import hosting, pipeline
 from . import research
 from . import batching
 from . import imaging
@@ -278,14 +278,15 @@ def get_wise_stack(
         log.exception("WiseView tiles query failed")
         raise HTTPException(502, f"WiseView tiles query failed: {exc}") from exc
 
-    gaia_sources = None
-    if gaia:
+    def load_gaia():
         try:
-            gaia_sources = wc.query_gaia(ra, dec, size_arcsec)
+            return wc.query_gaia(ra, dec, size_arcsec)
         except Exception as exc:
             log.warning("Gaia query failed, markers disabled: %s", exc)
+            return None
 
-    @research.source_reader
+    # The enclosing source_scope pins W1 until the optional marker pass.
+    # A slow catalog request must not hold up the actual image sequence.
     def fetch_epoch(ep):
         try:
             b1 = 1 if two_band else band_num
@@ -308,19 +309,6 @@ def get_wise_stack(
             return None
 
         t = Time(ep["mjdmean"], format="mjd")
-        markers = []
-        if gaia_sources:
-            try:
-                moved = wc.propagate(gaia_sources, t.decimalyear)
-                pix = imaging.world_to_pixels(fits_path, [(s["ra"], s["dec"]) for s in moved])
-                markers = [
-                    {**p, "gmag": s["gmag"], "source_id": s["source_id"]}
-                    for s, p in zip(moved, pix)
-                    if p is not None
-                ]
-            except Exception as exc:
-                log.warning("Gaia projection failed (epoch %s): %s", ep["epoch"], exc)
-
         frame = {
             "id": f"{band}_e{ep['epoch']}",
             "epoch": ep["epoch"],
@@ -332,18 +320,41 @@ def get_wise_stack(
             "width": w,
             "height": h,
             "wcs": wcs_dict,
-            "gaia_markers": markers,
+            "gaia_markers": [],
         }
         if data2 is not None:
             frame["data2_b64"] = imaging.array_to_b64(data2)
         if research.view.get():
             research.store_pixels(frame)
-        return frame
+        return frame, fits_path, t
 
-    with ThreadPoolExecutor(max_workers=int(os.getenv("SPHEREX_FETCH_WORKERS", "8"))) as pool:
-        results = list(research.map_context(pool, fetch_epoch, epochs))
+    def markers(item):
+        frame, fits_path, t = item
+        try:
+            moved = wc.propagate(gaia_sources, t.decimalyear)
+            pix = imaging.world_to_pixels(fits_path, [(s["ra"], s["dec"]) for s in moved])
+            frame["gaia_markers"] = [
+                {**p, "gmag": s["gmag"], "source_id": s["source_id"]}
+                for s, p in zip(moved, pix) if p is not None
+            ]
+        except Exception as exc:
+            log.warning("Gaia projection failed (epoch %s): %s", frame["epoch"], exc)
 
-    frames = [r for r in results if r is not None]
+    from contextvars import copy_context
+    workers = max(1, int(os.getenv("SPHEREX_FETCH_WORKERS", "8")))
+    ready = []
+    with ThreadPoolExecutor(max_workers=workers) as pool, pipeline.stage("wise_stack"):
+        catalog = pool.submit(copy_context().run, load_gaia) if gaia else None
+        ordered = sorted(epochs, key=lambda e: e["mjdmean"])
+        for item in research.ordered_window(pool, fetch_epoch, ordered, workers):
+            if item is not None:
+                ready.append(item)
+                pipeline.publish_frame(dict(item[0]))
+        gaia_sources = catalog.result() if catalog else None
+        if gaia_sources:
+            with pipeline.stage("gaia_projection"):
+                list(research.map_context(pool, markers, ready))
+    frames = [item[0] for item in ready]
     if epochs and not frames:
         raise HTTPException(502, f"WiseView listed {len(epochs)} epochs but returned no usable FITS images. Retry the archive request.")
     frames.sort(key=lambda f: f["mjd"])
@@ -418,18 +429,31 @@ def _fetch_aligned(
             omissions.append({"obs_id": im.obs_id, "access_url": im.access_url, "reason": reason})
             return None
         cutout_url = sx.get_cutout_url(im.access_url, ra, dec, size_arcsec * 1.45)
+        def aligned(url, shared=None):
+            path = sx.download_cutout(url)
+            with pipeline.stage("alignment"):
+                return cx.load_aligned_exposure(
+                    path, ra, dec, size_arcsec, background=background,
+                    pixscale_arcsec=pixscale_arcsec, resampling=resampling,
+                    expected_release=releases.product_release(im.access_url, im.survey),
+                    **({"shared_source": shared} if shared else {}),
+                )
         try:
-            fits_path = sx.download_cutout(cutout_url)
-            exp = cx.load_aligned_exposure(
-                fits_path,
-                ra,
-                dec,
-                size_arcsec,
-                background=background,
-                pixscale_arcsec=pixscale_arcsec,
-                resampling=resampling,
-                expected_release=releases.product_release(im.access_url, im.survey),
-            )
+            padded = pipeline.shared_size(ra, dec, size_arcsec, im.access_url)
+            exp = None
+            if padded and not sx.has_cutout(cutout_url):
+                try:
+                    shared_url = sx.get_cutout_url(im.access_url, ra, dec, padded)
+                    exp = aligned(shared_url, (padded, im.obs_id, int(im.band[-1])))
+                    pipeline.count("shared")
+                except research.CacheCapacityError:
+                    raise
+                except Exception:
+                    # An edge, ambiguous WCS or failed padded transfer cannot
+                    # change the smaller recipe's coverage or omission policy.
+                    pipeline.count("fallback")
+            if exp is None:
+                exp = aligned(cutout_url)
         except research.CacheCapacityError:
             raise
         except sx.CutoutNoOverlapError:
@@ -899,6 +923,9 @@ def get_epoch_coadds(
         else:  # long-only bin: grayscale from the single available channel
             frame["data_b64"] = imaging.array_to_b64(channels["long"]["disp"])
         frames.append(frame)
+        # Custom Lupton colours require a fixed, pooled scale from all visits.
+        if band:
+            pipeline.publish_frame(frame)
 
     return {
         "ra": ra,

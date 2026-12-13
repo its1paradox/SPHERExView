@@ -19,7 +19,7 @@ from . import detector_comparison as dc
 from . import spherex_client as sx
 from . import releases
 from . import hosting
-from . import research
+from . import research, pipeline
 from . import library
 
 router = APIRouter(prefix="/api/detector-comparison", tags=["detector comparison"])
@@ -44,7 +44,8 @@ def _run(job_id, recipe, cancel):
             raise dc.Cancelled()
         with _lock:
             _jobs[job_id]["status"] = "running"
-        result = dc.build(recipe, result_dir(job_id), progress, cancel)
+        with pipeline.running(research.current.get(), research.launch.get(), _jobs[job_id]["run"]):
+            result = dc.build(recipe, result_dir(job_id), progress, cancel)
         path = result_dir(job_id)
         # Publish only after all six slots in every epoch have been resolved.
         filename = 'overview.json' if research.view.get() else 'result.json'
@@ -66,6 +67,10 @@ def _run(job_id, recipe, cancel):
         with _lock:
             _jobs[job_id].update(status="error", message=str(exc))
     finally:
+        with _lock:
+            job = _jobs.get(job_id)
+            if job and "run" in job:
+                job["metrics"] = job.pop("run").timings()
         (result_dir(job_id) / 'first-epoch.json').unlink(missing_ok=True)
 
 
@@ -111,7 +116,7 @@ def start_comparison(recipe: dc.Recipe):
             for finished_id in terminal[:-8]:
                 _jobs.pop(finished_id)
             job_id, cancel = uuid.uuid4().hex, threading.Event()
-            _jobs[job_id] = {"status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": owner, "recipe_key": key, "refresh": research.refresh.get()}
+            _jobs[job_id] = {"run": pipeline.Run(), "status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": owner, "recipe_key": key, "refresh": research.refresh.get()}
             research.hold(research.workspace())
             try:
                 _pool.submit(copy_context().run, _run_guarded, job_id, recipe, cancel, lease)
@@ -135,7 +140,12 @@ def comparison_status(job_id: str):
     with _lock:
         job = _jobs.get(job_id)
         if job and job.get("workspace") == (str(research.current.get()) if research.current.get() else None):
-            state = {key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh")}
+            state = {key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh", "run")}
+            run = job.get("run")
+            if run:
+                state["metrics"] = run.timings()
+                if run.visit and job["done"] and not job["cancel"].is_set():
+                    state["live_visit"] = True
             if job["status"] == "running" and (path / "first-epoch.json").is_file():
                 state["first_epoch_ready"] = True
             return {"job_id": job_id, **state}
@@ -173,6 +183,19 @@ def _first_epoch_path(job_id):
             if path.is_file():
                 return path
     return None
+
+
+@router.get("/{job_id}/progress")
+def comparison_progress(job_id: str, index: int | None = None, received_tiles: int = 0):
+    with _lock:
+        job = _jobs.get(job_id)
+        if not (job and research.current.get() and job["workspace"] == str(research.current.get())):
+            raise HTTPException(404, "Comparison not found")
+        run = job.get("run")
+        visit = run.visit if run and not job["cancel"].is_set() and job["status"] == "running" else None
+    if not visit:
+        return Response(status_code=204)
+    return visit.snapshot(index, received_tiles)
 
 
 @router.get("/{job_id}/first-epoch")

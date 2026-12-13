@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   astroToolboxLimits,
   percentileLimits,
+  pixelToWorld,
   renderOffscreen,
   worldToPixel,
   zscaleLimits,
@@ -19,17 +20,20 @@ import {
 // rotation, and parity are all correct per frame -- a mover like Barnard's
 // star travels in one continuous direction across the mission boundary.
 
-// Local Jacobian of the frame's display-pixel grid at the target position:
-// image-pixel offsets per arcsecond of true east and true north motion.
-// Uses the exact worldToPixel (TAN) with a +-6" baseline; over 12" the
-// projection is linear to << 1 milli-pixel, so this is effectively exact.
+// Use the same tangent plane for sky pins and the image Jacobian. Unlike
+// dividing RA by cos(dec), this also works across 0° and near a pole.
+function skyPlane(ra, dec, size, fov) {
+  const scale = fov / (size * 3600);
+  return { height: size, crval1: ra, crval2: dec, crpix1: (size + 1) / 2,
+    crpix2: (size + 1) / 2, cd11: -scale, cd12: 0, cd21: 0, cd22: scale };
+}
+
 function eastNorthBasis(wcs, ra0, dec0) {
   const p0 = worldToPixel(wcs, ra0, dec0);
   if (!p0) return null;
-  const d = 6 / 3600; // 6 arcsec in degrees
-  const cosd = Math.cos((dec0 * Math.PI) / 180);
-  const pE = worldToPixel(wcs, ra0 + d / cosd, dec0);
-  const pN = worldToPixel(wcs, ra0, dec0 + d);
+  const plane = skyPlane(ra0, dec0, 12, 12);
+  const pE = worldToPixel(wcs, ...pixelToWorld(plane, 0, 6));
+  const pN = worldToPixel(wcs, ...pixelToWorld(plane, 6, 0));
   if (!pE || !pN) return null;
   return {
     p0,
@@ -96,22 +100,10 @@ export default function CombinedViewer({
 
   useEffect(() => setCopyStatus(''), [pin]);
 
-  // Sky <-> screen in the fixed shared frame: target at centre, north up,
-  // east left, displaySize/fov screen px per arcsec (small-angle, exact to
-  // well under a pixel at these fields).
-  const s = displaySize / fov;
-  const skyToScreen = (ra, dec) => {
-    const cosd = Math.cos((target.dec * Math.PI) / 180);
-    const dE = (ra - target.ra) * cosd * 3600;
-    const dN = (dec - target.dec) * 3600;
-    return [displaySize / 2 - s * dE, displaySize / 2 - s * dN];
-  };
-  const screenToSky = (x, y) => {
-    const cosd = Math.cos((target.dec * Math.PI) / 180);
-    const dE = (displaySize / 2 - x) / s;
-    const dN = (displaySize / 2 - y) / s;
-    return [target.ra + dE / 3600 / cosd, target.dec + dN / 3600];
-  };
+  const plane = skyPlane(target.ra, target.dec, displaySize, fov);
+  const skyToScreen = (ra, dec) => worldToPixel(plane, ra, dec) || [-1, -1];
+  const screenToSky = (x, y) => x === displaySize / 2 && y === displaySize / 2
+    ? [target.ra, target.dec] : pixelToWorld(plane, x, y);
 
   // Click drops (or moves) the shared pin at the clicked sky position.
   const onClick = (e) => {
@@ -157,7 +149,8 @@ export default function CombinedViewer({
   const reference = frames[Math.min(referenceIndex, frames.length - 1)];
   const nWise = frames.filter(e => e.mission === 'WISE').length;
   const nSpherex = frames.length - nWise;
-  const waiting = spherexPending && !nSpherex && index === frames.length - 1;
+  const waiting = (spherexPending && i === frames.length - 1) ||
+    (wisePending && entry?.mission === 'WISE' && frames[i + 1]?.mission !== 'WISE');
   const pixels = useFramePixels(visible ? [entry?.f, reference?.f, wiseFrames[0]] : [],
     visible && playing ? frames.slice(i + 1, i + 4).map(next => next.f) : []);
 
@@ -212,7 +205,11 @@ export default function CombinedViewer({
     // The two missions can finish in either order. Retain the selected
     // observations and the user's pause state as the other mission arrives.
     const old = previousFrames.current;
-    const locate = position => Math.max(0, frames.findIndex(e => e.f === old[position]?.f));
+    const locate = position => {
+      const prior = old[position];
+      return Math.max(0, frames.findIndex(e => e.f === prior?.f || (e.f.id &&
+        e.mission === prior?.mission && e.f.id === prior.f.id && e.mjd === prior.mjd)));
+    };
     setIndex(locate);
     setReferenceIndex(locate);
     previousFrames.current = frames;
@@ -344,8 +341,8 @@ export default function CombinedViewer({
       </div>
       <aside className="timeline-inspector" aria-label="Timeline controls">
       <div className="mission-jumps" role="group" aria-label="Jump to mission">
-        <button type="button" disabled={!nWise} aria-pressed={entry.mission === 'WISE'} onClick={() => jumpTo('WISE')}>WISE <span>{wisePending ? 'Loading…' : nWise}</span></button>
-        <button type="button" disabled={!nSpherex} aria-pressed={entry.mission === 'SPHEREx'} onClick={() => jumpTo('SPHEREx')}>SPHEREx <span>{spherexPending ? 'Loading…' : nSpherex}</span></button>
+        <button type="button" disabled={!nWise} aria-pressed={entry.mission === 'WISE'} onClick={() => jumpTo('WISE')}>WISE <span>{wisePending ? (nWise ? nWise + '…' : 'Loading…') : nWise}</span></button>
+        <button type="button" disabled={!nSpherex} aria-pressed={entry.mission === 'SPHEREx'} onClick={() => jumpTo('SPHEREx')}>SPHEREx <span>{spherexPending ? (nSpherex ? nSpherex + '…' : 'Loading…') : nSpherex}</span></button>
       </div>
       {pin && (
         <div className="timeline-pin" aria-label="Pinned source">

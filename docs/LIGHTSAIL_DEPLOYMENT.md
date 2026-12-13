@@ -85,7 +85,7 @@ curl --fail http://127.0.0.1:10000/api/health
 Review disk usage and Lightsail CPU burst balance during the pilot. New work
 is refused below 3 GiB free, but active downloads can consume additional disk.
 The Compose configuration reserves up to 8 GiB for generated products and
-2 GiB for shared source FITS. Idle fields expire after 30 days or earlier
+6 GiB for shared source FITS. Idle fields expire after 30 days or earlier
 under disk pressure. The private recipe index lives at
 `/srv/spherexview/data/cache/managed/library.sqlite3`. Preserve the mounted
 data directory across updates. No paid snapshot backup has been enabled.

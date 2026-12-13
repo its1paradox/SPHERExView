@@ -18,7 +18,7 @@ import uuid
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from . import library
-from . import hosting
+from . import hosting, pipeline
 
 router = APIRouter(prefix="/api/research", tags=["temporary result transfer"])
 current = ContextVar("research", default=None)
@@ -269,7 +269,7 @@ def cached(function):
                 if existing is not None:
                     return retained_response(*existing.result())
             lease = hosting.acquire() if retained else None
-            with source_scope():
+            with source_scope(), pipeline.running(current.get(), launch.get()) as run:
                 result = function(*args, **kwargs)
             if retained:
                 product = uuid.uuid4().hex
@@ -283,7 +283,9 @@ def cached(function):
                     saved.unlink(missing_ok=True)
                     raise
                 pending.set_result((saved, checked))
-                return retained_response(saved, checked)
+                response = retained_response(saved, checked)
+                response.headers["X-Processing-Metrics"] = json.dumps(run.timings(), separators=(",", ":"))
+                return response
             if path.exists():
                 os.utime(path, None)
                 maintain_outputs(path)
@@ -346,6 +348,13 @@ def ordered_window(pool, function, items, workers):
         yield pending.popleft().result()
 
 
+@router.get('/frames/{request}')
+def current_frames(request: str, offset: int = 0):
+    if not current.get() or not re.fullmatch(r"[a-f0-9]{32}", request) or offset < 0:
+        raise HTTPException(404)
+    return {"frames": pipeline.read_frames(current.get(), request.encode(), offset)}
+
+
 @router.get('/history')
 def history(x_research_key: str = Header(default='')):
     return {'targets': library.history(owner(x_research_key))}
@@ -394,6 +403,8 @@ class ResearchMiddleware:
         refresh_token = refresh.set(headers.get(b'x-research-refresh') == b'1')
         session = headers.get(b'x-workspace-launch', b'')
         launch_token = launch.set(session if field_view and re.fullmatch(b'[0-9a-f]{32}', session) else None)
+        request = headers.get(b'x-frame-request', b'')
+        preview_token = pipeline.progress_id.set(request if field_view and re.fullmatch(b'[0-9a-f]{32}', request) else None)
         async def private_send(message):
             if message['type'] == 'http.response.start':
                 message['headers'] = [(k,v) for k,v in message.get('headers',[]) if k.lower() != b'cache-control'] + [(b'cache-control',b'private, no-store')]
@@ -405,6 +416,7 @@ class ResearchMiddleware:
             view.reset(view_token)
             refresh.reset(refresh_token)
             launch.reset(launch_token)
+            pipeline.progress_id.reset(preview_token)
             release(path)
 
 

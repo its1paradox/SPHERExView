@@ -6,12 +6,16 @@ import { fetchApi } from './api.js';
 export function useTimelineProduct(query, url, enabled, decode) {
   const [product, setProduct] = useState(null);
   const current = product?.query === query && product?.url === url ? product : null;
-  const complete = Boolean(current?.frames);
+  const complete = Boolean(current?.frames && !current.building);
   useEffect(() => {
     if (!query || !enabled || complete) return;
     const controller = new AbortController();
     (async () => {
-      const response = await fetchApi(url, { signal: controller.signal });
+      const onFrames = url.startsWith('/api/wise-stack?') ? frames => {
+        if (!controller.signal.aborted) setProduct({ query, url, building: true,
+          ...decode({ frames, count: frames.length }), message: `WISE: ${frames.length} epochs · loading…` });
+      } : undefined;
+      const response = await fetchApi(url, { signal: controller.signal, onFrames });
       if (!response.ok) throw new Error((await response.json()).detail || response.statusText);
       const body = await response.json();
       if (!controller.signal.aborted) setProduct({ query, url, ...decode(body) });

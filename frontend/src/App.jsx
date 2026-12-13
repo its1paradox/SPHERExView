@@ -251,7 +251,11 @@ export default function App({ visible = true, initialHash = window.location.hash
       params.set('long_detectors', recipe.long.join(','));
     }
     const timer = window.setTimeout(() => {
-      fetchApi(`/api/epoch-coadds?${params}`, { signal: controller.signal })
+      const onFrames = recipe.band ? frames => {
+        if (combinedCoaddKey.current !== key || controller.signal.aborted) return;
+        setCombinedCoadds(frames.map(frame => toCombinedCoaddFrame(frame, recipe)));
+      } : undefined;
+      fetchApi(`/api/epoch-coadds?${params}`, { signal: controller.signal, onFrames })
         .then((r) =>
           r.ok ? r.json() : r.json().then((b) => Promise.reject(new Error(b.detail || r.statusText))),
         )
@@ -275,6 +279,7 @@ export default function App({ visible = true, initialHash = window.location.hash
         .catch((err) => {
           if (err.name === 'AbortError' || combinedCoaddKey.current !== key) return;
           combinedCoaddKey.current = null;
+          setCombinedCoadds([]);
           setCoaddsPending(false);
           setCombinedCoaddStatus(`${recipe.label} failed: ${err.message}`);
         });
@@ -471,7 +476,7 @@ export default function App({ visible = true, initialHash = window.location.hash
                   <CombinedViewer
                     visible={visible}
                     setView={setView}
-                    wisePending={!wise}
+                    wisePending={!wise || wise.building}
                     spherexPending={view.combinedMode === 'exposures' ? !individual : coaddsPending}
                     wiseFrames={wiseFrames}
                     spherexFrames={view.combinedMode === 'exposures' ? spherexFrames : combinedCoadds}

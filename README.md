@@ -36,10 +36,18 @@ respect for the archive's requested wait time. See
 ## Using SPHERExView
 
 The landing page is your **research library**. Enter a sky position and field
-width, then choose **WISE–SPHEREx** or **6 detectors**. Searches from either
-tool are retained automatically, with one entry per exact coordinates, field
-width, survey and release selection. Each tool remembers its own recipe and
-display settings. The library link in either viewer returns to this dashboard.
+width and release, then choose **Open workspace**. The timeline and detector
+tabs share one target and remember their own settings. Both can run at once.
+When the two recipes select the same exposure, the timeline can use the
+detector download if the original native window can be recovered. An
+ambiguous or clipped window triggers a separate archive request.
+
+While the first visit builds, the detector tab shows provisional measurements
+at the selected position and adds each completed detector. Wait for the
+completed visit before exporting a spectrum. The timeline can start playing
+before all epochs and Gaia markers arrive. A pin stays at a fixed sky
+position across visits. For a moving source, check its position in each
+visit before interpreting a fixed-aperture measurement.
 
 The server keeps completed products on disk and indexes recipes in SQLite. An
 unchanged recipe can reopen immediately from the index. The index includes the

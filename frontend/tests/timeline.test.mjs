@@ -51,6 +51,7 @@ async function mount(hash = '', responseOverride, workspace = false) {
     const parsed = new URL(url, 'http://localhost');
     let result;
     if (parsed.pathname === '/api/epoch-stack') result = { count: raw.length, cutouts: raw };
+    else if (parsed.pathname.startsWith('/api/research/frames/')) result = { frames: [] };
     else if (parsed.pathname === '/api/wise-stack') result = { count: wise.length, frames: wise };
     else if (parsed.pathname === '/api/epoch-coadds') {
       const gray = parsed.searchParams.get('ref') === 'none';
@@ -478,5 +479,54 @@ test('failed lazy pixels show an error rather than silently advancing playback',
     assert.match((app.q('[role="alert"]') || app.q('.error')).textContent,/Synthetic pixel download failed/);
     assert.ok(app.q('.timeline-target-bar'));
     assert.deepEqual(app.errors,[]);
+  } finally { app.dom.window.close(); }
+});
+
+test('progressive WISE playback retains the selected observation across final delivery', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app = await mount('#ra=10&dec=-5&speed=140', async (url, result) => {
+    if (url.pathname === '/api/wise-stack' || url.pathname === '/api/epoch-coadds') await gate;
+    if (url.pathname.startsWith('/api/research/frames/') && url.searchParams.get('offset') === '0') {
+      // The first polling URL belongs to the WISE request.
+      const first = app.requests.find(r => r.startsWith('/api/research/frames/'));
+      if (first === url.pathname + url.search) return { frames: wise };
+    }
+    return result;
+  });
+  try {
+    const position = () => app.q('.combined-viewer .frame-count')?.textContent;
+    await settle(() => position() === '2/2');
+    app.button('Pause').click();
+    await settle(() => app.button('Play'));
+    release();
+    await settle(() => position() === '2/4');
+    assert.match(app.q('.timeline-current figcaption').textContent, /2010-07-01/);
+    assert.deepEqual(app.errors, []);
+  } finally { release(); app.dom.window.close(); }
+});
+
+test('a fixed sky pin wraps RA and stays fixed as a moving source changes mission', async () => {
+  const app = await mount('#ra=359.999&dec=72&size=240&speed=1200', (url, body) => {
+    for (const [i, f] of (body.frames || []).entries()) {
+      f.wcs = { ...wcs, crval1: 359.999, crval2: 72 };
+      const pixels = new Float32Array(16);
+      pixels[(url.pathname === '/api/wise-stack' ? 12 : 4) - i * 4 + 2] = 100;
+      f.data_b64 = Buffer.from(pixels.buffer).toString('base64');
+    }
+    return body;
+  });
+  try {
+    await settle(() => app.q('.combined-viewer .frame-count')?.textContent === '1/4');
+    const canvas = app.q('.timeline-current canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 450, height: 450 });
+    canvas.dispatchEvent(new app.w.MouseEvent('click', { clientX: 180, clientY: 225, bubbles: true }));
+    await settle(() => app.q('.timeline-pin'));
+    const pin = app.q('.timeline-pin').textContent;
+    assert.match(pin, /^0\.02057/);
+    app.w.document.querySelectorAll('.mission-jumps button')[1].click();
+    await settle(() => app.q('.timeline-current figcaption').textContent.includes('SPHEREx'));
+    assert.equal(app.q('.timeline-pin').textContent, pin);
+    assert.deepEqual(app.errors, []);
   } finally { app.dom.window.close(); }
 });

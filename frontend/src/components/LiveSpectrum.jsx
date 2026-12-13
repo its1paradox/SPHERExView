@@ -29,7 +29,7 @@ function SpectrumRecovery({ epoch, index, sky, recipe, setDisplay }) {
   </div>;
 }
 
-export default function LiveSpectrum({ epoch, index, cellMessage, sky, recipe, pinned, preview, display, setDisplay, failures = 0, previewSubset = false, onClearPin, onFieldCenter }) {
+export default function LiveSpectrum({ building = false, epoch, index, cellMessage, sky, recipe, pinned, preview, display, setDisplay, failures = 0, previewSubset = false, onClearPin, onFieldCenter }) {
   const spectrumRelease = epoch?.spectrum_release_summary?.data_release || epoch?.data_release;
   const svg = useRef(null), [active, setActive] = useState(null);
   const frequency = display.spectrumFrequency, subtractSky = display.spectrumLocalSky, completeOnly = !!display.spectrumComplete;
@@ -92,8 +92,8 @@ export default function LiveSpectrum({ epoch, index, cellMessage, sky, recipe, p
         {onFieldCenter && <button aria-label="Use field center" title="Use field center" onClick={onFieldCenter}>Center</button>}
         {pinned && <button aria-label="Clear spectrum pin" title="Clear spectrum pin" onClick={onClearPin}>Unpin</button>}
         <button aria-label={frequency ? 'Wavelength axis' : 'Frequency axis'} title={frequency ? 'Switch to wavelength' : 'Switch to frequency'} aria-pressed={frequency} onClick={() => setFrequency(v => !v)}>{frequency ? 'λ (µm)' : 'ν (THz)'}</button>
-        <button aria-label="Save spectrum CSV" title="Save spectrum CSV" disabled={!points.length} onClick={() => save(new Blob([spectrumCsv(points, sky, recipe, epoch, subtractSky, completeOnly)], { type: 'text/csv' }), 'spherex-aperture-spectrum.csv')}>CSV</button>
-        <button aria-label="Save spectrum PNG" title="Save spectrum PNG" disabled={!points.length} onClick={downloadPng}>PNG</button>
+        <button aria-label="Save spectrum CSV" title="Save spectrum CSV" disabled={building || !points.length} onClick={() => save(new Blob([spectrumCsv(points, sky, recipe, epoch, subtractSky, completeOnly)], { type: 'text/csv' }), 'spherex-aperture-spectrum.csv')}>CSV</button>
+        <button aria-label="Save spectrum PNG" title="Save spectrum PNG" disabled={building || !points.length} onClick={downloadPng}>PNG</button>
       </div>
     </div>
     <div className="spectrum-options spectrum-filters">
@@ -108,6 +108,7 @@ export default function LiveSpectrum({ epoch, index, cellMessage, sky, recipe, p
       </select></label>
       <label className="compare-check"><input aria-label="Show measurement aperture" type="checkbox" checked={display.showAperture} onChange={e => { const checked = e.target.checked; setDisplay(d => ({ ...d, showAperture: checked })); }} />Aperture overlay</label>
     </div>
+    {building && <div className="spectrum-availability" role="status"><strong>Provisional spectrum</strong> · {building.examined}/{building.visit_total} exposures processed. Exports unlock when this epoch is complete.</div>}
     {!subtractSky && <div className="spectrum-availability" role="status"><strong>Local sky is included in these aperture sums.</strong> Residual background can dominate the flux and mimic spectral features.</div>}
     {guideStyle !== 'off' && points.length > 0 && !guides.length && <p className="spectrum-note">Too few complete measurements at nearby wavelengths to draw a guide.</p>}
     {(availability.partial > 0 || availability.total > availability.usable) && <div className="spectrum-availability" role="status">

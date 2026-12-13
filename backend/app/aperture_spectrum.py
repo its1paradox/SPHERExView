@@ -97,7 +97,21 @@ def exact_ellipse(shape, x, y, a, b, theta):
     return result
 
 
-def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega, sky_wcs, wcs_out, n, radius):
+def sky_grid(wcs_out, n):
+    """Output positions and sky offsets are identical for every input exposure."""
+    yy, xx = np.indices((n, n))
+    ra, dec = wcs_out.pixel_to_world_values(xx.ravel(), yy.ravel())
+    coords = SkyCoord(ra * u.deg, dec * u.deg)
+    offsets = []
+    for angle in (90, 0):
+        plus = coords.directional_offset_by(angle * u.deg, .5 * u.arcsec)
+        minus = coords.directional_offset_by((angle + 180) * u.deg, .5 * u.arcsec)
+        offsets.append((plus.ra.deg, plus.dec.deg, minus.ra.deg, minus.dec.deg))
+    return ra, dec, offsets
+
+
+def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega, sky_wcs, wcs_out, n, radius,
+                  *, grid=None, priority=None, background=None):
     """Return one measurement per output grid center; no reprojection of flux.
 
     The annulus radii are 1.5r and 2.5r. All weights of a native pixel are
@@ -105,27 +119,40 @@ def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega,
     between aperture/annulus. Masked/edge apertures are never renormalized.
     """
     maps = {key: np.full((n, n), np.nan, dtype="<f4") for key in UNITS}
-    yy, xx = np.indices((n, n))
-    ra, dec = wcs_out.pixel_to_world_values(xx.ravel(), yy.ravel())
-    coords = SkyCoord(ra * u.deg, dec * u.deg)
+    ra, dec, offsets = grid if grid is not None else sky_grid(wcs_out, n)
+    # Project the full grid together even for a single priority position.
+    # SIP inversion can converge differently on a smaller input vector.
     x, y = sky_wcs.world_to_pixel_values(ra, dec)
-    # Pixel / arcsec Jacobian, including SIP; offsets are tangent east/north.
     columns = []
-    for angle in (90, 0):
-        plus = coords.directional_offset_by(angle * u.deg, .5 * u.arcsec)
-        minus = coords.directional_offset_by((angle + 180) * u.deg, .5 * u.arcsec)
-        xp, yp = sky_wcs.world_to_pixel_values(plus.ra.deg, plus.dec.deg)
-        xm, ym = sky_wcs.world_to_pixel_values(minus.ra.deg, minus.dec.deg)
+    for plus_ra, plus_dec, minus_ra, minus_dec in offsets:
+        xp, yp = sky_wcs.world_to_pixel_values(plus_ra, plus_dec)
+        xm, ym = sky_wcs.world_to_pixel_values(minus_ra, minus_dec)
         columns.append(np.stack((xp - xm, yp - ym), axis=-1))
     jacobian = np.stack(columns, axis=-1)
     finite = np.isfinite(jacobian).all(axis=(1, 2)) & np.isfinite(x) & np.isfinite(y)
     indices = np.flatnonzero(finite)
     axes, scales, _ = np.linalg.svd(jacobian[indices])
     angles = np.arctan2(axes[:, 1, 0], axes[:, 0, 0])
+    def integrate(mask):
+        _integrate(maps, indices[mask], radius * scales[mask], angles[mask], x, y,
+                   sci, variance, wavelength, bandwidth, valid, sky_valid, omega)
+        return maps
+
+    if background is not None and priority is not None:
+        # Only the priority cell is readable before the future completes.
+        # The worker writes disjoint indices and keeps all source arrays alive.
+        first = indices == priority
+        integrate(first)
+        return maps, background.submit(integrate, ~first)
+    return integrate(slice(None))
+
+
+def _integrate(maps, indices, radii, angles, x, y,
+               sci, variance, wavelength, bandwidth, valid, sky_valid, omega):
     # Group only equal clipped shapes. Each reduction still traverses the same
     # native pixels in the same row-major order as a single-position sum.
     groups = {}
-    for i, (a, b), theta in zip(indices, radius * scales, angles):
+    for i, (a, b), theta in zip(indices, radii, angles):
         if not (0 < b <= a < 100):
             continue
         # A common native-pixel bounding box makes the covariance accounting explicit.
@@ -156,7 +183,6 @@ def aperture_maps(sci, variance, wavelength, bandwidth, valid, sky_valid, omega,
             cols = left[:, None, None] + np.arange(shape[1])[None, None, :]
             _measure_batch(maps, indices, area, aperture, sky, (rows, cols),
                            sci, variance, wavelength, bandwidth, valid, sky_valid, omega)
-    return maps
 
 
 def _measure_batch(maps, indices, area, aperture, sky, pixels,
@@ -178,15 +204,21 @@ def _measure_batch(maps, indices, area, aperture, sky, pixels,
     ap_area = aw.sum(axis=(1, 2))
     wave, width = wavelength[pixels], bandwidth[pixels]
     # Preserve the compact summation order for the irregular wavelength mask.
-    for row in np.flatnonzero(usable):
-        used = aw[row] > 0
-        weights = aw[row][used]
-        wavelengths = wave[row][used]
-        i = indices[row]
-        maps["wavelength"].flat[i] = np.sum(weights * wavelengths) / ap_area[row]
-        maps["bandwidth"].flat[i] = np.sum(weights * width[row][used]) / ap_area[row]
-        maps["lambda_min"].flat[i] = np.min(wavelengths)
-        maps["lambda_max"].flat[i] = np.max(wavelengths)
+    used = aw > 0
+    lengths = used.sum(axis=(1, 2))
+    for length in np.unique(lengths[usable]):
+        if not length:
+            raise ValueError("Missing positive solid angle in a usable aperture")
+        rows = np.flatnonzero(usable & (lengths == length))
+        mask = used[rows]
+        def compact(array):
+            return array[rows][mask].reshape(len(rows), length)
+        weights, wavelengths = compact(aw), compact(wave)
+        target = indices[rows]
+        maps["wavelength"].flat[target] = np.sum(weights * wavelengths, axis=1) / ap_area[rows]
+        maps["bandwidth"].flat[target] = np.sum(weights * compact(width), axis=1) / ap_area[rows]
+        maps["lambda_min"].flat[target] = np.min(wavelengths, axis=1)
+        maps["lambda_max"].flat[target] = np.max(wavelengths, axis=1)
 
     def store(prefix, keep, coefficients):
         flux = np.sum(coefficients * intensity, axis=(1, 2))

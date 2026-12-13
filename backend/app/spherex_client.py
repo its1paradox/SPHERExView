@@ -44,7 +44,7 @@ import astropy.units as u
 import requests
 from astropy.coordinates import SkyCoord
 from astroquery.ipac.irsa import Irsa
-from . import releases
+from . import releases, pipeline
 
 log = logging.getLogger("spherex-wiseview")
 
@@ -357,6 +357,10 @@ def _looks_like_fits(path):
         return False
 
 
+def has_cutout(url):
+    return _looks_like_fits(_cache_path(url))
+
+
 @research.source_download(_cache_path)
 def download_cutout(cutout_url: str) -> str:
     """Download a FITS cutout (with on-disk caching). Returns the local path.
@@ -372,6 +376,7 @@ def download_cutout(cutout_url: str) -> str:
     os.makedirs(research.cache_dir(CACHE_DIR), exist_ok=True)
     path = _cache_path(cutout_url)
     if _looks_like_fits(path):
+        pipeline.count("fits_hits")
         return path
 
     # Keep our own retry loop: failures can occur while consuming the body,
@@ -409,6 +414,8 @@ def download_cutout(cutout_url: str) -> str:
                     elif not _looks_like_fits(tmp):
                         last_err = f"invalid or truncated FITS response ({size} bytes)"
                     else:
+                        pipeline.count("fits_downloads")
+                        pipeline.count("fits_bytes", size)
                         os.replace(tmp, path)
                         return path
         except requests.RequestException as exc:

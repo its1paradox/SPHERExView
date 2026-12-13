@@ -1,0 +1,1 @@
+import{c as t,j as o}from"./releases-fD1DgC1s.js";import{L as r}from"./WorkspaceSettings-BIDhJgqg.js";import{D as e}from"./DetectorComparison-QRE0kTnM.js";import"./render-DAm51NQZ.js";t(document.getElementById("root")).render(o.jsxs(o.Fragment,{children:[o.jsx(r,{}),o.jsx(e,{})]}));

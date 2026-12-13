@@ -259,6 +259,32 @@ async function saveResult(target,tool,key,response,network,options,extra={},acti
     throw storageError(e);
   } finally { progress(urls.length,true); notifyResearch(); }
 }
+// A frame stream is scoped to one owner, target and request. Its previews
+// never enter history or replace the original request's complete response.
+function watchFrames(headers, onFrames) {
+  const request = randomId(), frames = [], controller = new AbortController();
+  headers.set('X-Frame-Request', request);
+  const scope = new Headers();
+  for (const key of ['X-Research-Key','X-Research-Target']) scope.set(key, headers.get(key));
+  let timer;
+  async function poll() {
+    try {
+      const r = await fetch(`/api/research/frames/${request}?offset=${frames.length}`,
+        { headers: scope, signal: controller.signal });
+      if (r.ok) {
+        const batch = await r.json();
+        if (!controller.signal.aborted && batch.frames?.length) {
+          frames.push(...batch.frames);
+          onFrames(frames.slice());
+        }
+      }
+    } catch { /* The full request remains authoritative. */ }
+    if (!controller.signal.aborted) timer = window.setTimeout(poll, 1200);
+  }
+  timer = window.setTimeout(poll, 1200);
+  return () => { controller.abort(); window.clearTimeout(timer); };
+}
+
 export async function localResearchFetch(url,options,network) {
   if(typeof window==='undefined' || typeof url!=='string' || !(url.startsWith('/api/') || url.startsWith('/static/cutouts/'))) return network(url,options);
   const parsed=new URL(url,window.location.origin), method=options?.method || 'GET';
@@ -271,6 +297,8 @@ export async function localResearchFetch(url,options,network) {
   const headers=new Headers(options?.headers); headers.set('X-Research-Key',browserKey());headers.set('X-Research-Target',target.id);
   if (window.location.pathname.endsWith('/workspace.html')) headers.set('X-Workspace-Launch', launchId ||= randomId());
   const scoped={...options,headers};
+  if (/^\/api\/detector-comparison\/[a-f0-9]+\/(progress|first-epoch)$/.test(parsed.pathname))
+    return network(url,scoped);
   if (/^\/api\/detector-comparison\/[a-f0-9]+\/spectra\/\d+\/cell\/\d+$/.test(parsed.pathname)) return network(url,scoped);
   const tool=parsed.pathname.startsWith('/api/detector-comparison')?'detectors':'timeline';
   const key=`${target.id}|${recipe ? recipeKey(recipe) : canonical(url)}`;
@@ -325,6 +353,7 @@ export async function localResearchFetch(url,options,network) {
     scoped.onResearchWait=()=>report({phase:'queued',message:'Waiting for server capacity; this request will retry automatically',done:0,total:0});
     scoped.onResearchAttempt=()=>report({phase:'running',message,done:0,total:0});
   }
+  const stop = science && options?.onFrames ? watchFrames(headers,options.onFrames) : null;
   try {
     const response=await network(url,scoped);
     if(!response.ok) {
@@ -367,5 +396,5 @@ export async function localResearchFetch(url,options,network) {
   } catch(e) {
     await report({phase:e.name==='AbortError'?'cancelled':'error',message:e.message,done:0,total:0}).catch(()=>{});
     throw e;
-  } finally { if(heartbeat)window.clearInterval(heartbeat); }
+  } finally { stop?.(); if(heartbeat)window.clearInterval(heartbeat); }
 }

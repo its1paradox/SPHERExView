@@ -20,7 +20,7 @@ from collections import deque
 from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from . import research
+from . import research, pipeline
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -260,9 +260,16 @@ class Samples:
     mjd: float
     metadata: dict
     spectrum: dict | None = None
+    pending: object = None
 
 
-def load_samples(path, image, recipe, wcs_out, n, calibration_loader=None):
+def _counts(metadata, maps):
+    metadata.update(spectrum_status="ready", spectrum_valid_positions=int(np.isfinite(maps["flux"]).sum()),
+                    spectrum_usable_positions=int(np.isfinite(maps["usable_flux"]).sum()))
+
+
+def load_samples(path, image, recipe, wcs_out, n, calibration_loader=None, *,
+                 grid=None, priority=None, background=None):
     detector = detector_of(image)
     release = releases.product_release(image.access_url, image.survey)
     with fits.open(path) as hdul, ExitStack() as stack:
@@ -394,14 +401,23 @@ def load_samples(path, image, recipe, wcs_out, n, calibration_loader=None):
         }
         # An unavailable flux calibration must never turn a coadd intensity into
         # a fabricated flux. Keep the valid coadd and report the spectrum failure.
-        spectral_maps = None
+        spectral_maps = pending = None
         if recipe.include_spectra:
             try:
                 omega, area_metadata = spectrum.solid_angles(header, detector, release, xcal, ycal)
-                spectral_maps = spectrum.aperture_maps(sci, variance, wavelength, bandwidth, valid,
-                    (flags & (1 << bit_map["MP_SOURCE"])) == 0, omega, sky_wcs, wcs_out, n, recipe.aperture_radius_arcsec)
-                metadata.update(area_metadata, spectrum_status="ready", spectrum_valid_positions=int(np.isfinite(spectral_maps["flux"]).sum()),
-                    spectrum_usable_positions=int(np.isfinite(spectral_maps["usable_flux"]).sum()))
+                # A cutout with no coadd samples needs all positions before
+                # we know whether the exposure can contribute to the spectrum.
+                defer = background is not None and priority is not None and index.size
+                native = ((n - 1 - priority // n) * n + priority % n) if defer else None
+                values = spectrum.aperture_maps(sci, variance, wavelength, bandwidth, valid,
+                    (flags & (1 << bit_map["MP_SOURCE"])) == 0, omega, sky_wcs, wcs_out, n,
+                    recipe.aperture_radius_arcsec, grid=grid, priority=native, background=background)
+                metadata.update(area_metadata)
+                if defer:
+                    spectral_maps, pending = values
+                else:
+                    spectral_maps = values
+                    _counts(metadata, spectral_maps)
             except research.CacheCapacityError:
                 raise
             except Exception as exc:
@@ -412,7 +428,7 @@ def load_samples(path, image, recipe, wcs_out, n, calibration_loader=None):
         # Its native-pixel measurement must not depend on coadd resampling.
         if not index.size and not metadata.get("spectrum_usable_positions", 0):
             raise InputError("no_valid_samples", "No valid coadd pixels or usable aperture measurements in this field and wavelength selection")
-        return Samples(index, *selected, weight, mjd, metadata, spectral_maps)
+        return Samples(index, *selected, weight, mjd, metadata, spectral_maps, pending)
 
 
 class Accumulator:
@@ -496,6 +512,27 @@ def save_epoch(path, epoch, products, wcs, recipe, provenance):
     fits.HDUList(hdus).writeto(path, overwrite=True, checksum=True)
 
 
+def _initial_cell(view, wcs, n):
+    """Use a saved pin for scheduling only. The client checks the cell ID."""
+    from urllib.parse import parse_qs
+    query = parse_qs(view.hash.lstrip("#"))
+    try:
+        x, y = wcs.world_to_pixel_values(float(query["pinra"][0]), float(query["pindec"][0]))
+        col, row = math.floor(x + .5), math.floor(n - .5 - y)
+        if 0 <= row < n and 0 <= col < n:
+            return row * n + col
+    except (KeyError, ValueError, OverflowError):
+        pass
+    return n // 2 * n + n // 2
+
+
+def cutout_width(recipe):
+    width = recipe.size_arcsec * 1.45
+    if recipe.include_spectra:
+        width += 5 * recipe.aperture_radius_arcsec + 24.8
+    return width
+
+
 def prefetch_downloads(images, recipe, downloader, cancelled):
     """Prefetch across detector boundaries, consuming in deterministic input order."""
     workers = min(8, max(1, int(os.getenv("SPHEREX_COMPARISON_FETCH_WORKERS", os.getenv("SPHEREX_FETCH_WORKERS", "4")))))
@@ -509,10 +546,7 @@ def prefetch_downloads(images, recipe, downloader, cancelled):
             if im is None:
                 break
             # Include annulus and native-pixel margin even for the smallest field.
-            cutout_size = recipe.size_arcsec * 1.45
-            if recipe.include_spectra:
-                cutout_size += 5 * recipe.aperture_radius_arcsec + 24.8
-            url = sx.get_cutout_url(im.access_url, recipe.ra, recipe.dec, cutout_size)
+            url = sx.get_cutout_url(im.access_url, recipe.ra, recipe.dec, cutout_width(recipe))
             queue.append((im, url, pool.submit(copy_context().run, downloader, url)))
     try:
         fill()
@@ -531,7 +565,7 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
           query=sx.query_sia2, downloader=sx.download_cutout, loader=load_samples):
     """Query once, retain provenance, stream each input once, publish six slots atomically."""
     progress(f"Querying SPHEREx {recipe.release.upper()} releases", 0, 0)
-    with warnings.catch_warnings(record=True) as caught:
+    with pipeline.stage("discovery"), warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         radius_deg = recipe.size_arcsec / 7200
         if recipe.include_spectra:
@@ -562,11 +596,34 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
         selected.append(per_detector)
     if recipe.include_spectra and selected_total * n * n > spectrum.MAX_SPECTRAL_CELLS:
         raise ValueError(f"Precomputed spectra exceed {spectrum.MAX_SPECTRAL_CELLS:,} exposure/pixel samples; disable aperture spectra for an images-only build, reduce the field or time range, use coarser pixels, or select an explicit preview cap")
+    run = pipeline.current()
+    if recipe.include_spectra:
+        pipeline.share_exposures(recipe.ra, recipe.dec, recipe.size_arcsec, cutout_width(recipe),
+                                 (im.access_url for visit in selected for sub in visit for im in sub))
+    grid = spectrum.sky_grid(wcs, n) if recipe.include_spectra and loader is load_samples else None
     for k, (rows_in_epoch, grouping, start, end) in enumerate(groups):
         epoch = {"inventory_releases": releases.release_summary(releases.product_release(im.access_url, im.survey) for im in rows_in_epoch)["data_releases"], "index": k, "grouping": grouping, "mjd_start": float(start), "mjd_end": float(end), "datetime_start": Time(start, format="mjd").isot, "datetime_end": Time(end, format="mjd").isot, "tiles": []}
         products, epoch_inputs, spectral_samples = {}, [], []
         ordered = [im for sub in selected[k] for im in sub]
-        with closing(prefetch_downloads(ordered, recipe, downloader, cancelled)) as downloads:
+        visit = None
+        if run and research.view.get() and k == 0:
+            base = dict(recipe=recipe.model_dump(mode="json"), width=n, height=n,
+                        wcs=imaging.wcs_to_dict(wcs, n), epoch_count=len(groups), n_selected=selected_total,
+                        preview_subset=any(r["status"] == "preview_excluded" for r in excluded))
+            run.visit = visit = pipeline.Visit(base, epoch, len(ordered), _initial_cell(research.view.get(), wcs, n))
+        # One background worker per admitted build. Bound the outstanding
+        # native arrays and never allow a partial grid into the FITS writer.
+        outstanding = deque()
+        limit = max(1, min(16, 160000 // (n*n + math.ceil(cutout_width(recipe) / 6.)**2)))
+
+        def finish():
+            future, meta = outstanding.popleft()
+            with pipeline.stage("grid_wait"):
+                _counts(meta, future.result())
+
+        with ExitStack() as stack:
+            downloads = stack.enter_context(closing(prefetch_downloads(ordered, recipe, downloader, cancelled)))
+            worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if visit and grid else None
             for detector, sub in enumerate(selected[k], start=1):
                 accumulator, accepted, failures = Accumulator(n), [], []
                 for _ in sub:
@@ -575,10 +632,15 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
                         raise Cancelled()
                     record = {"data_release": releases.product_release(im.access_url, im.survey), "superseded_products": im.extra.get("superseded_products", []), "epoch": k, "detector": detector, "obs_id": im.obs_id, "did": str(im.extra.get("obs_publisher_did", "")), "url": im.access_url, "cutout_url": url, "archive_mjd_mid": float(im.mjd_mid), "archive_mjd_start": im.t_min, "archive_mjd_end": im.t_max}
                     record["input_index"] = len(provenance)
+                    if len(outstanding) >= limit:
+                        finish()
+                    priority = visit.target if visit else None
                     try:
-                        path = download.result()
-                        with research.source_scope():
-                            samples = loader(path, im, recipe, wcs, n)
+                        with pipeline.stage("download_wait"):
+                            path = download.result()
+                        with research.source_scope(), pipeline.stage("calibration_and_measurement"):
+                            options = dict(grid=grid, priority=priority, background=worker) if grid else {}
+                            samples = loader(path, im, recipe, wcs, n, **options)
                         if samples.index.size:
                             accumulator.add(samples)
                             accepted.append(samples.mjd)
@@ -588,6 +650,10 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
                         if recipe.include_spectra and samples.spectrum is not None:
                             spectral_samples.append({"detector": detector, "obs_id": im.obs_id, "mjd": samples.mjd,
                                 "data_release": record["data_release"], "input_index": len(provenance), "arrays": samples.spectrum})
+                            if samples.pending is not None:
+                                outstanding.append((samples.pending, record))
+                            if visit:
+                                visit.add(spectral_samples[-1], samples.pending, priority)
                     except (Cancelled, research.CacheCapacityError):
                         raise
                     except Exception as exc:
@@ -600,6 +666,8 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
                     provenance.append(record)
                     epoch_inputs.append(record)
                     finished += 1
+                    if visit:
+                        visit.done = finished
                     progress(f"Epoch {k + 1}/{len(groups)} · D{detector} · {finished}/{selected_total} exposures", finished, selected_total)
                 maps = accumulator.finish(recipe.min_exposures)
                 has_data = bool(np.isfinite(maps["intensity"]).any())
@@ -609,6 +677,12 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
                     products[detector] = maps
                     tile["maps"] = encode_maps(maps)
                 epoch["tiles"].append(tile)
+                if visit:
+                    visit.tile(tile)
+            while outstanding:
+                if cancelled.is_set():
+                    raise Cancelled()
+                finish()
         epoch.update(releases.release_summary(r["data_release"] for r in epoch_inputs if r["status"] == "accepted" and r["coadd_status"] == "ready"))
         epoch["spectrum_release_summary"] = releases.release_summary(s["data_release"] for s in spectral_samples)
         epoch["spectra_enabled"] = recipe.include_spectra
@@ -637,6 +711,8 @@ def build(recipe: Recipe, output_dir: Path, progress: Callable, cancelled: threa
                 "epoch_count": len(groups), "n_selected": selected_total,
                 "preview_subset": any(row["status"] == "preview_excluded" for row in excluded),
             })
+        if run and visit:
+            run.visit = None
         research.maintain_outputs(research.workspace())
     if cancelled.is_set():
         raise Cancelled()

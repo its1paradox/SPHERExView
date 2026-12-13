@@ -1,4 +1,4 @@
-import { useSpectrumCell } from '../lib/spectrumCell.js';
+import { decodeCell, useSpectrumCell } from '../lib/spectrumCell.js';
 import { fetchApi } from '../lib/api';
 import { beginResearch, saveResearchView } from '../lib/research.js';
 import ReleaseSelect from './ReleaseSelect.jsx';
@@ -171,7 +171,7 @@ function Tile({ tile, values, result, display, setDisplay, limits, pin, setPin, 
         onPointerCancel={() => { drag.current = null; }} onPointerLeave={() => { if (!drag.current) setHover(null); }}
         onDoubleClick={event => { const [x, y] = position(event); setDisplay(v => zoomAt(v, event.shiftKey ? .5 : 2, x / side, y / side)); }}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); choosePin(screenToImage(side / 2, side / 2, side, result.width, display)); } }} />
-      {tile.status !== 'ok' && <div className="detector-empty"><strong>{rgb ? 'RGB needs all six detectors' : tile.status === 'missing' ? 'No observations in this epoch' : 'No usable coadd'}</strong><span>{rgb ? 'No common six-detector coverage. Individual tiles and spectra remain available.' : tile.n_accepted ? `Coverage below ${result.recipe.min_exposures} exposures per pixel` : Object.keys(tile.failures).join(' · ').replaceAll('_', ' ') || 'This detector remains empty'}</span></div>}
+      {tile.status !== 'ok' && <div className="detector-empty"><strong>{result.building && (rgb || tile.status === 'pending') ? 'Processing' : rgb ? 'RGB needs all six detectors' : tile.status === 'missing' ? 'No observations in this epoch' : 'No usable coadd'}</strong><span>{result.building && (rgb || tile.status === 'pending') ? 'Waiting for detector inputs' : rgb ? 'No common six-detector coverage. Individual tiles and spectra remain available.' : tile.n_accepted ? `Coverage below ${result.recipe.min_exposures} exposures per pixel` : Object.keys(tile.failures).join(' · ').replaceAll('_', ' ') || 'This detector remains empty'}</span></div>}
       {!rgb && tile.status === 'ok' && display.mode === 'color' && !referenceAvailable && <div className="detector-empty"><strong>Reference D{display.reference} unavailable</strong><span>Select another reference or use grayscale to inspect D{tile.detector}.</span></div>}
     </div>
     <footer>{rgb && <div className="tile-color-key rgb-key"><span>R: (D5+6)/2</span><span>G: (D3+4)/2</span><span>B: (D1+2)/2</span></div>}<span>{tile.n_accepted} / {tile.n_selected} exposures used{tile.n_selected < tile.n_inventory ? ' · subset' : ''}</span><span title={`${date(tile.mjd_start)} → ${date(tile.mjd_end)} UTC`}>{date(tile.mjd_start)}{tile.mjd_end > tile.mjd_start ? ` → ${date(tile.mjd_end)}` : ''} UTC</span></footer>
@@ -185,6 +185,7 @@ export default function DetectorComparison({ visible = true, initialHash = windo
   const [completed, setResult] = useState(null), [resultForm, setResultForm] = useState(null);
   const [firstVisit, setFirstVisit] = useState(null);
   const result = completed || firstVisit;
+  const requestedCell = useRef(null);
   const [epoch, setEpoch] = useState(initial.epoch), [pin, setPin] = useState(initial.pin), [hover, setHover] = useState(null);
   const [selected, setSelected] = useState(1), [playing, setPlaying] = useState(false), [speed, setSpeed] = useState(1000), [completeOnly, setCompleteOnly] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -231,11 +232,31 @@ export default function DetectorComparison({ visible = true, initialHash = windo
       const started = await jsonRequest('/api/detector-comparison', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(recipe) });
       if (!mounted.current || current !== generation.current) return;
       setJobId(started.job_id);
-      let requestedVisit = false;
+      let requestedVisit = false, previousProgress = null, decodedTiles = [];
       while (mounted.current && current === generation.current) {
         const job = await jsonRequest(`/api/detector-comparison/${started.job_id}`);
         if (!mounted.current || current !== generation.current) return;
         setStatus(job.message);
+        if (job.live_visit && !job.first_epoch_ready && !completed && epoch === 0) {
+          const index = requestedCell.current;
+          const signature = job.done + '/' + index;
+          if (previousProgress !== signature) {
+            try {
+              const query = '?received_tiles=' + decodedTiles.length + (index == null ? '' : '&index=' + index);
+              const response = await fetchApi(`/api/detector-comparison/${started.job_id}/progress` + query);
+              if (response.status === 200) {
+                const visit = decodeResult(await response.json());
+                if (!mounted.current || current !== generation.current) return;
+                visit.epochs[0] = decodeCell(visit.epochs[0], visit.cell, visit.cell.index);
+                const tiles = visit.epochs[0].tiles;
+                for (const [i, tile] of decodedTiles.entries()) tiles[i] = tile;
+                decodedTiles = tiles.slice(0, visit.ready_tiles);
+                previousProgress = signature;
+                setFirstVisit(visit);
+              }
+            } catch { /* The next status update can retry this temporary view. */ }
+          }
+        }
         if (job.first_epoch_ready && !requestedVisit && !completed && epoch === 0) {
           requestedVisit = true;
           // A complete first visit can be inspected while later visits run.
@@ -354,8 +375,12 @@ export default function DetectorComparison({ visible = true, initialHash = windo
   const modeSwitch = <div className="view-switch" role="group" aria-label="Comparison display">{[['gray', 'Grayscale'], ['color', 'Color comparison'], ['wavelength', 'Wavelength color']].map(([mode, label]) => <button key={mode} aria-pressed={display.mode === mode} onClick={() => show('mode', mode)}>{label}</button>)}</div>;
   const openExpanded = (detector, opener) => { expandOpener.current = opener; setSelected(detector); setPlaying(false); setHover(null); setExpanded(true); };
   const tileView = (tile, expandedTile = false) => <Tile key={tile.detector} {...{ tile, result, display, setDisplay, limits, pin, setPin, hover, setHover, selected, setSelected }} values={tile.detector === 7 ? rgb.brightness : layers[epoch]?.[tile.detector - 1]} color={tile.detector === 7 ? null : colorFrames[epoch]?.[tile.detector - 1]} rgb={tile.detector === 7 ? rgb : null} colorWhite={tile.detector === 7 ? rgbWhite : colorWhite} referenceAvailable={referenceAvailable} onExpand={openExpanded} expanded={expandedTile} />;
-  const cell = useSpectrumCell(resultJobId || jobId, currentEpoch, currentEpoch?.spectra_deferred && workspaceLayout === 'images' ? null : pixelIndex);
-  const spectrumView = result && <LiveSpectrum display={display} setDisplay={setDisplay} epoch={cell.epoch} index={cell.index} cellMessage={cell.message} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
+  requestedCell.current = pixelIndex;
+  const savedCell = useSpectrumCell(resultJobId || jobId, currentEpoch, currentEpoch?.spectra_deferred && workspaceLayout === 'images' ? null : pixelIndex);
+  // Never reuse a previous pin's provisional measurements at a different position.
+  const cell = result?.building ? { epoch: currentEpoch, index: result.cell.index === pixelIndex ? 0 : null,
+    message: pixelIndex == null ? 'Pin a source to inspect its spectrum.' : 'Measuring the selected position…' } : savedCell;
+  const spectrumView = result && <LiveSpectrum building={result.building ? result : null} display={display} setDisplay={setDisplay} epoch={cell.epoch} index={cell.index} cellMessage={cell.message} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
 
   const exportFigure = () => {
     const canvas = document.createElement('canvas'); canvas.width = 2400; canvas.height = 1590;
@@ -431,7 +456,7 @@ export default function DetectorComparison({ visible = true, initialHash = windo
         </section>
         </div>
         <div className="workspace-summary">
-        <div className="compare-status" role="status">{busy && <span className="comparison-spinner" />}{firstVisit && !completed && <strong>Epoch 1 of {firstVisit.epoch_count} ready · </strong>}{status}{result?.preview_subset && <strong className="subset-badge">Preview subset</strong>}</div>
+        <div className="compare-status" role="status">{busy && <span className="comparison-spinner" />}{firstVisit && !completed && <strong>{firstVisit.building ? 'In progress · ' : `Epoch 1 of ${firstVisit.epoch_count} ready · `}</strong>}{status}{result?.preview_subset && <strong className="subset-badge">Preview subset</strong>}</div>
         <button className="fit-workspace" type="button" onClick={workspace.reset} title="Restore both panels to fit the available screen">Fit workspace</button>
         </div>
         {error && <div className="compare-error" role="alert">{error}</div>}

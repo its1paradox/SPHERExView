@@ -242,6 +242,45 @@ def _masked_bilinear_reproject(sci, var, valid, wcs_in, wcs_out, shape_out):
     return sci_out, var_out, covered
 
 
+def _aligned_crop(header, data, ra, dec, size, source):
+    """Recover the native timeline window, including all alternate WCS origins.
+
+    Only allow interior, unambiguously rounded cuts of the same archive product.
+    A clipped or unsupported window must be fetched at the original size.
+    """
+    from astropy.nddata import Cutout2D
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    padded, obs_id, detector = source
+    if header.get("OBSID") != obs_id or header.get("DETECTOR") != detector:
+        raise ValueError("Wrong detector or observation for sharing")
+    wcs = WCS(header)
+    # Check both the nominal SPHEREx sampling and the measured plate scale.
+    scale = proj_plane_pixel_scales(wcs) * 3600.
+    position = np.array(wcs.world_to_pixel_values(ra, dec))
+    if not np.all(np.isfinite(position)) or wcs.sip is None:
+        raise ValueError("Missing or invalid cutout WCS")
+    for extent in (padded, size):
+        dims = extent / scale
+        nominal = round(extent / 6.2)
+        if np.any(np.abs(dims - nominal) >= .49999):
+            raise ValueError("Ambiguous native pixel count")
+        corner = position - nominal / 2
+        if np.any(np.abs(corner - np.rint(corner)) < 1e-4):
+            raise ValueError("Ambiguous cutout origin")
+        if extent == padded and (data.shape != (nominal, nominal) or np.any(np.ceil(corner) != 0)):
+            raise ValueError("Clipped archive source")
+    cut = Cutout2D(data, position, size * u.arcsec, wcs=wcs, mode="strict", copy=False)
+    if cut.shape != (nominal, nominal):
+        raise ValueError("Timeline cutout size mismatch")
+    cropped = header.copy()
+    for axis, offset in enumerate(cut.origin_original, 1):
+        for suffix in ("", "A", "W"):
+            key = f"CRPIX{axis}{suffix}"
+            cropped[key] -= offset
+        cropped[f"NAXIS{axis}"] = nominal
+    return cropped, cut.slices_original
+
+
 def load_aligned_exposure(
     fits_path: str,
     ra: float,
@@ -251,6 +290,7 @@ def load_aligned_exposure(
     pixscale_arcsec: float = COADD_PIXSCALE_ARCSEC,
     resampling: str = "nearest",
     expected_release: str | None = None,
+    shared_source=None,
 ) -> AlignedExposure:
     """Read one SPHEREx QR cutout and resample it onto the shared grid.
 
@@ -299,6 +339,9 @@ def load_aligned_exposure(
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            if shared_source is not None:
+                header, region = _aligned_crop(header, sci, ra, dec, out_size_arcsec * 1.45, shared_source)
+                sci, var, flags = sci[region], var[region], flags[region]
             wcs_sky = WCS(header)
 
             # LVF wavelength at the target's native detector position, from
