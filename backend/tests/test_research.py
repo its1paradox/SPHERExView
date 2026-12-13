@@ -145,8 +145,8 @@ def test_retained_wise_frame_preserves_both_images_and_exact_source_coordinates(
     import numpy as np
     from backend.app import wise_client
     assert wise_client._epoch_cache_path(12.000001,2,120,1,1) != wise_client._epoch_cache_path(12.000002,2,120,1,1)
-    monkeypatch.setattr(wise_client,'get_epochs',lambda *a: [dict(epoch=0,forward=True,mjdmean=59001)])
-    monkeypatch.setattr(wise_client,'download_epoch_cutout',lambda ra,dec,size,band,epoch: band)
+    monkeypatch.setattr(wise_client,'get_tile',lambda *a: {'epochs':[dict(epoch=0,band=b,forward=True,mjdmean=59001) for b in (1,2)]})
+    monkeypatch.setattr(wise_client,'download_epoch_cutout',lambda ra,dec,size,band,epoch,tile: band)
     monkeypatch.setattr(main.imaging,'fits_to_array',lambda band: (np.array([[np.nan,-band]],dtype='<f4'),1,2,None,{}))
     client = TestClient(main.app)
     url = '/api/wise-stack?ra=1&dec=2&band=w1w2'

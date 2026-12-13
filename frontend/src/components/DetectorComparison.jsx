@@ -1,4 +1,4 @@
-import { useSpectrumCell } from '../lib/spectrumCell.js';
+import { decodeCell, useSpectrumCell } from '../lib/spectrumCell.js';
 import { fetchApi } from '../lib/api';
 import { beginResearch, saveResearchView } from '../lib/research.js';
 import ReleaseSelect from './ReleaseSelect.jsx';
@@ -171,18 +171,21 @@ function Tile({ tile, values, result, display, setDisplay, limits, pin, setPin, 
         onPointerCancel={() => { drag.current = null; }} onPointerLeave={() => { if (!drag.current) setHover(null); }}
         onDoubleClick={event => { const [x, y] = position(event); setDisplay(v => zoomAt(v, event.shiftKey ? .5 : 2, x / side, y / side)); }}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); choosePin(screenToImage(side / 2, side / 2, side, result.width, display)); } }} />
-      {tile.status !== 'ok' && <div className="detector-empty"><strong>{rgb ? 'RGB needs all six detectors' : tile.status === 'missing' ? 'No observations in this epoch' : 'No usable coadd'}</strong><span>{rgb ? 'No common six-detector coverage. Individual tiles and spectra remain available.' : tile.n_accepted ? `Coverage below ${result.recipe.min_exposures} exposures per pixel` : Object.keys(tile.failures).join(' · ').replaceAll('_', ' ') || 'This detector remains empty'}</span></div>}
+      {tile.status !== 'ok' && <div className="detector-empty"><strong>{result.building && (rgb || tile.status === 'pending') ? 'Processing' : rgb ? 'RGB needs all six detectors' : tile.status === 'missing' ? 'No observations in this epoch' : 'No usable coadd'}</strong><span>{result.building && (rgb || tile.status === 'pending') ? 'Waiting for detector inputs' : rgb ? 'No common six-detector coverage. Individual tiles and spectra remain available.' : tile.n_accepted ? `Coverage below ${result.recipe.min_exposures} exposures per pixel` : Object.keys(tile.failures).join(' · ').replaceAll('_', ' ') || 'This detector remains empty'}</span></div>}
       {!rgb && tile.status === 'ok' && display.mode === 'color' && !referenceAvailable && <div className="detector-empty"><strong>Reference D{display.reference} unavailable</strong><span>Select another reference or use grayscale to inspect D{tile.detector}.</span></div>}
     </div>
     <footer>{rgb && <div className="tile-color-key rgb-key"><span>R: (D5+6)/2</span><span>G: (D3+4)/2</span><span>B: (D1+2)/2</span></div>}<span>{tile.n_accepted} / {tile.n_selected} exposures used{tile.n_selected < tile.n_inventory ? ' · subset' : ''}</span><span title={`${date(tile.mjd_start)} → ${date(tile.mjd_end)} UTC`}>{date(tile.mjd_start)}{tile.mjd_end > tile.mjd_start ? ` → ${date(tile.mjd_end)}` : ''} UTC</span></footer>
   </article>;
 }
 
-export default function DetectorComparison() {
-  const initial = useRef(readState(window.location.hash)).current;
-  const savedResult = useRef(new URLSearchParams(window.location.hash.slice(1)).get('result')).current;
+export default function DetectorComparison({ visible = true, initialHash = window.location.hash, onViewHash, onTarget, requestedPin } = {}) {
+  const initial = useRef(readState(initialHash)).current;
+  const savedResult = useRef(new URLSearchParams(initialHash.slice(1)).get('result')).current;
   const [form, setForm] = useState(initial.form), [display, setDisplay] = useState(initial.display);
-  const [result, setResult] = useState(null), [resultForm, setResultForm] = useState(null);
+  const [completed, setResult] = useState(null), [resultForm, setResultForm] = useState(null);
+  const [firstVisit, setFirstVisit] = useState(null);
+  const result = completed || firstVisit;
+  const requestedCell = useRef(null);
   const [epoch, setEpoch] = useState(initial.epoch), [pin, setPin] = useState(initial.pin), [hover, setHover] = useState(null);
   const [selected, setSelected] = useState(1), [playing, setPlaying] = useState(false), [speed, setSpeed] = useState(1000), [completeOnly, setCompleteOnly] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -219,6 +222,7 @@ export default function DetectorComparison() {
     event?.preventDefault();
     let recipe;
     try { recipe = recipeFromForm(form); } catch (e) { setError(e.message); return; }
+    if (event && onTarget?.(recipe, stateHash(form, display, 0, null))) return;
     setSettingsSection(null);
     const snapshot = structuredClone(form), current = ++generation.current;
     setBusy(true); setPlaying(false); setError(''); setStatus('Starting comparison…');
@@ -228,10 +232,46 @@ export default function DetectorComparison() {
       const started = await jsonRequest('/api/detector-comparison', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(recipe) });
       if (!mounted.current || current !== generation.current) return;
       setJobId(started.job_id);
+      let requestedVisit = false, previousProgress = null, decodedTiles = [];
       while (mounted.current && current === generation.current) {
         const job = await jsonRequest(`/api/detector-comparison/${started.job_id}`);
         if (!mounted.current || current !== generation.current) return;
         setStatus(job.message);
+        if (job.live_visit && !job.first_epoch_ready && !completed && epoch === 0) {
+          const index = requestedCell.current;
+          const signature = job.done + '/' + index;
+          if (previousProgress !== signature) {
+            try {
+              const query = '?received_tiles=' + decodedTiles.length + (index == null ? '' : '&index=' + index);
+              const response = await fetchApi(`/api/detector-comparison/${started.job_id}/progress` + query);
+              if (response.status === 200) {
+                const visit = decodeResult(await response.json());
+                if (!mounted.current || current !== generation.current) return;
+                visit.epochs[0] = decodeCell(visit.epochs[0], visit.cell, visit.cell.index);
+                const tiles = visit.epochs[0].tiles;
+                for (const [i, tile] of decodedTiles.entries()) tiles[i] = tile;
+                decodedTiles = tiles.slice(0, visit.ready_tiles);
+                previousProgress = signature;
+                setFirstVisit(visit);
+              }
+            } catch { /* The next status update can retry this temporary view. */ }
+          }
+        }
+        if (job.first_epoch_ready && !requestedVisit && !completed && epoch === 0) {
+          requestedVisit = true;
+          // A complete first visit can be inspected while later visits run.
+          // Only /result can publish a saved recipe or unlock full exports.
+          try {
+            const response = await fetchApi(`/api/detector-comparison/${started.job_id}/first-epoch`);
+            if (response.ok) {
+              const visit = decodeResult(await response.json());
+              if (!mounted.current || current !== generation.current) return;
+              setFirstVisit(visit);
+            }
+          } catch {
+            // The final result can supersede this optional, temporary response.
+          }
+        }
         if (job.status === 'complete') {
           const raw = await jsonRequest(`/api/detector-comparison/${started.job_id}/result`);
           if (!mounted.current || current !== generation.current) return;
@@ -246,7 +286,7 @@ export default function DetectorComparison() {
         await new Promise(resolve => setTimeout(resolve, 1200));
       }
     } catch (e) { if (mounted.current && current === generation.current) { setError(e.message); setStatus('Build did not complete.'); } }
-    finally { if (mounted.current && current === generation.current) { setBusy(false); setJobId(null); } }
+    finally { if (mounted.current && current === generation.current) { setFirstVisit(null); setBusy(false); setJobId(null); } }
   };
   useEffect(() => {
     mounted.current = true;
@@ -276,13 +316,21 @@ export default function DetectorComparison() {
     return () => { mounted.current = false; generation.current++; };
   }, []);
 
-  useEffect(() => { window.history.replaceState(null, '', stateHash(resultForm || form, display, epoch, pin) + ((resultJobId || savedResult) ? `&result=${encodeURIComponent(resultJobId || savedResult)}` : '')); }, [form, resultForm, display, epoch, pin, resultJobId]);
+  useEffect(() => {
+    const hash = stateHash(resultForm || form, display, epoch, pin);
+    if (onViewHash) onViewHash(hash);
+    else window.history.replaceState(null, '', hash + ((resultJobId || savedResult) ? `&result=${encodeURIComponent(resultJobId || savedResult)}` : ''));
+  }, [form, resultForm, display, epoch, pin, resultJobId]);
+  useEffect(() => {
+    if (requestedPin) { setPin(requestedPin); setHover(null); }
+  }, [requestedPin]);
   const eligible = useMemo(() => result ? result.epochs.map((e, i) => !completeOnly || e.complete_six ? i : -1).filter(i => i >= 0) : [], [result, completeOnly]);
   const currentEpoch = result?.epochs[epoch];
   const next = delta => setEpoch(k => eligible.length ? eligible[(Math.max(0, eligible.indexOf(k)) + delta + eligible.length) % eligible.length] : k);
   useEffect(() => { if (eligible.length && !eligible.includes(epoch)) setEpoch(eligible[0]); if (!eligible.length) setPlaying(false); }, [eligible, epoch]);
-  useEffect(() => { if (!playing || eligible.length < 2) return; const timer = setInterval(() => next(1), speed); return () => clearInterval(timer); }, [playing, speed, eligible]);
+  useEffect(() => { if (!visible || !playing || eligible.length < 2) return; const timer = setInterval(() => next(1), speed); return () => clearInterval(timer); }, [visible, playing, speed, eligible]);
   useEffect(() => {
+    if (!visible) return;
     const key = event => {
       if (settingsSection || event.defaultPrevented || ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(event.target.tagName) || event.ctrlKey || event.metaKey || event.altKey) return;
       if (expanded && (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.code === 'Space')) return;
@@ -293,7 +341,7 @@ export default function DetectorComparison() {
       if (event.key === '0') { event.preventDefault(); setDisplay(v => ({ ...v, zoom: 1, panX: 0, panY: 0 })); }
     };
     document.addEventListener('keydown', key); return () => document.removeEventListener('keydown', key);
-  }, [eligible, expanded, settingsSection]);
+  }, [visible, eligible, expanded, settingsSection]);
   const layers = useMemo(() => result?.epochs.map(e => e.tiles.map(t => layerArray(t, display.layer))) || [], [result, display.layer]);
   const automatic = useMemo(() => pooledLimits(layers.flat(), display.layer), [layers, display.layer]);
   const lo = display.vmin === '' ? automatic[0] : Number(display.vmin), hi = display.vmax === '' ? automatic[1] : Number(display.vmax);
@@ -327,8 +375,12 @@ export default function DetectorComparison() {
   const modeSwitch = <div className="view-switch" role="group" aria-label="Comparison display">{[['gray', 'Grayscale'], ['color', 'Color comparison'], ['wavelength', 'Wavelength color']].map(([mode, label]) => <button key={mode} aria-pressed={display.mode === mode} onClick={() => show('mode', mode)}>{label}</button>)}</div>;
   const openExpanded = (detector, opener) => { expandOpener.current = opener; setSelected(detector); setPlaying(false); setHover(null); setExpanded(true); };
   const tileView = (tile, expandedTile = false) => <Tile key={tile.detector} {...{ tile, result, display, setDisplay, limits, pin, setPin, hover, setHover, selected, setSelected }} values={tile.detector === 7 ? rgb.brightness : layers[epoch]?.[tile.detector - 1]} color={tile.detector === 7 ? null : colorFrames[epoch]?.[tile.detector - 1]} rgb={tile.detector === 7 ? rgb : null} colorWhite={tile.detector === 7 ? rgbWhite : colorWhite} referenceAvailable={referenceAvailable} onExpand={openExpanded} expanded={expandedTile} />;
-  const cell = useSpectrumCell(resultJobId, currentEpoch, currentEpoch?.spectra_deferred && workspaceLayout === 'images' ? null : pixelIndex);
-  const spectrumView = result && <LiveSpectrum display={display} setDisplay={setDisplay} epoch={cell.epoch} index={cell.index} cellMessage={cell.message} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
+  requestedCell.current = pixelIndex;
+  const savedCell = useSpectrumCell(resultJobId || jobId, currentEpoch, currentEpoch?.spectra_deferred && workspaceLayout === 'images' ? null : pixelIndex);
+  // Never reuse a previous pin's provisional measurements at a different position.
+  const cell = result?.building ? { epoch: currentEpoch, index: result.cell.index === pixelIndex ? 0 : null,
+    message: pixelIndex == null ? 'Pin a source to inspect its spectrum.' : 'Measuring the selected position…' } : savedCell;
+  const spectrumView = result && <LiveSpectrum building={result.building ? result : null} display={display} setDisplay={setDisplay} epoch={cell.epoch} index={cell.index} cellMessage={cell.message} sky={chosenSky} recipe={result.recipe} pinned={!!pin} preview={preview} previewSubset={result.preview_subset} failures={result.inputs.filter(i => i.epoch === epoch && i.spectrum_status === 'unavailable').length} onClearPin={() => setPin(null)} onFieldCenter={() => { setPin({ ra: result.recipe.ra, dec: result.recipe.dec }); setHover(null); }} />;
 
   const exportFigure = () => {
     const canvas = document.createElement('canvas'); canvas.width = 2400; canvas.height = 1590;
@@ -398,13 +450,13 @@ export default function DetectorComparison() {
         </form>
         <section className="compare-toolbar" aria-label="Epoch playback">
           <div className="epoch-buttons"><button disabled={!eligible.length} onClick={() => next(-1)} aria-label="Previous epoch">←</button><button disabled={eligible.length < 2} onClick={() => setPlaying(v => !v)}>{playing ? 'Pause' : 'Play'}</button><button disabled={!eligible.length} onClick={() => next(1)} aria-label="Next epoch">→</button></div>
-          <label className="epoch-slider">Epoch {result ? epoch + 1 : '—'} / {result?.epochs.length || '—'}<input aria-label="Epoch" type="range" min="0" max={Math.max(0, eligible.length - 1)} value={Math.max(0, eligible.indexOf(epoch))} disabled={eligible.length < 2} onChange={e => { setPlaying(false); setEpoch(eligible[Number(e.target.value)]); }} /></label>
+          <label className="epoch-slider">Epoch {result ? epoch + 1 : '—'} / {result?.epoch_count || result?.epochs.length || '—'}<input aria-label="Epoch" type="range" min="0" max={Math.max(0, eligible.length - 1)} value={Math.max(0, eligible.indexOf(epoch))} disabled={eligible.length < 2} onChange={e => { setPlaying(false); setEpoch(eligible[Number(e.target.value)]); }} /></label>
           <label>Interval<select value={speed} onChange={e => setSpeed(Number(e.target.value))}><option value={500}>0.5 s</option><option value={1000}>1 s</option><option value={2000}>2 s</option></select></label>
           <label className="compare-check"><input type="checkbox" checked={completeOnly} onChange={e => setCompleteOnly(e.target.checked)} />Complete six only</label>
         </section>
         </div>
         <div className="workspace-summary">
-        <div className="compare-status" role="status">{busy && <span className="comparison-spinner" />}{status}{result?.preview_subset && <strong className="subset-badge">Preview subset</strong>}</div>
+        <div className="compare-status" role="status">{busy && <span className="comparison-spinner" />}{firstVisit && !completed && <strong>{firstVisit.building ? 'In progress · ' : `Epoch 1 of ${firstVisit.epoch_count} ready · `}</strong>}{status}{result?.preview_subset && <strong className="subset-badge">Preview subset</strong>}</div>
         <button className="fit-workspace" type="button" onClick={workspace.reset} title="Restore both panels to fit the available screen">Fit workspace</button>
         </div>
         {error && <div className="compare-error" role="alert">{error}</div>}
@@ -474,7 +526,8 @@ export default function DetectorComparison() {
           <button onClick={() => setDisplay(v => ({ ...v, zoom: 1, panX: 0, panY: 0 }))}>Reset field of view</button>
           <label className="compare-check"><input type="checkbox" disabled={display.mode !== 'gray'} checked={display.invert} onChange={e => show('invert', e.target.checked)} />Invert grayscale</label><label className="compare-check"><input type="checkbox" checked={display.smooth} onChange={e => show('smooth', e.target.checked)} />Display smoothing</label><p>A shared scale is frozen across all loaded epochs; grayscale limits and inversion apply in grayscale mode. Display adjustments never rebuild or alter scientific arrays.</p>
         </fieldset>
-        {result && <fieldset data-settings-section="data"><legend>Export &amp; provenance</legend><details className="advanced-photometry"><summary>Advanced: IRSA PSF-fit spectrum</summary><p>A separate extraction using IRSA’s PSF-fitting service. This is a different measurement from the local aperture spectrum and submits a remote processing job. It uses the exact pinned position, or the field center when unpinned, and can take minutes or longer.</p><a className="compare-download" href={`spectrum.html#${new URLSearchParams({ ra: pin?.ra ?? result.recipe.ra, dec: pin?.dec ?? result.recipe.dec, release: result.recipe.release })}`} target="_blank" rel="noopener noreferrer">Open IRSA PSF-fit viewer{pin ? ' at pinned position' : ' at field center'} ↗</a></details><button onClick={exportFigure}>Export tiles PNG + settings</button><button className="compare-download" data-export-url={`/api/detector-comparison/${resultJobId}/epochs/${currentEpoch.index}.fits`} onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/epochs/${currentEpoch.index}.fits`, `spherex-${resultJobId}-epoch.fits`)}>Download epoch FITS</button>{(currentEpoch.spectra_enabled || currentEpoch.spectra.length > 0) && <button className="compare-download" onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/spectra/${currentEpoch.index}.fits`, `spherex-${resultJobId}-spectrum.fits`)}>Download aperture spectra FITS</button>}<button className="compare-download" onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/manifest`, `spherex-${resultJobId}-manifest.json`)}>Download full manifest</button><p>FITS includes intensity, variance, coverage, weights, wavelength/time maps, WCS and input provenance. DR1 and QR3 share compatible calibrations; each input retains its release provenance. PNG retains labels and display limits.</p><details><summary>{selected === 7 ? 'All detectors' : `D${selected}`} input provenance ({currentInputs.length})</summary><div className="comparison-inputs">{currentInputs.length ? currentInputs.map((input, i) => <article key={i}><a href={input.url} target="_blank" rel="noreferrer">{input.obs_id}</a><span>{input.status.replaceAll('_', ' ')}</span>{input.reason && <p>{input.reason}</p>}{input.spectrum_reason && <p>Aperture spectrum unavailable: {input.spectrum_reason}</p>}{input.pipeline_version && <small>{input.data_release?.toUpperCase()} · Pipeline {input.pipeline_version} · PSF header: {input.psf_header_status.replaceAll('_', ' ')}</small>}</article>) : <p>No observations for D{selected} in this epoch.</p>}</div></details></fieldset>}
+        {firstVisit && !completed && <p data-settings-section="data">Full exports will be available when all epochs finish.</p>}
+        {completed && <fieldset data-settings-section="data"><legend>Export &amp; provenance</legend><details className="advanced-photometry"><summary>Advanced: IRSA PSF-fit spectrum</summary><p>A separate extraction using IRSA’s PSF-fitting service. This is a different measurement from the local aperture spectrum and submits a remote processing job. It uses the exact pinned position, or the field center when unpinned, and can take minutes or longer.</p><a className="compare-download" href={`spectrum.html#${new URLSearchParams({ ra: pin?.ra ?? result.recipe.ra, dec: pin?.dec ?? result.recipe.dec, release: result.recipe.release })}`} target="_blank" rel="noopener noreferrer">Open IRSA PSF-fit viewer{pin ? ' at pinned position' : ' at field center'} ↗</a></details><button onClick={exportFigure}>Export tiles PNG + settings</button><button className="compare-download" data-export-url={`/api/detector-comparison/${resultJobId}/epochs/${currentEpoch.index}.fits`} onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/epochs/${currentEpoch.index}.fits`, `spherex-${resultJobId}-epoch.fits`)}>Download epoch FITS</button>{(currentEpoch.spectra_enabled || currentEpoch.spectra.length > 0) && <button className="compare-download" onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/spectra/${currentEpoch.index}.fits`, `spherex-${resultJobId}-spectrum.fits`)}>Download aperture spectra FITS</button>}<button className="compare-download" onClick={e => downloadSaved(e, `/api/detector-comparison/${resultJobId}/manifest`, `spherex-${resultJobId}-manifest.json`)}>Download full manifest</button><p>FITS includes intensity, variance, coverage, weights, wavelength/time maps, WCS and input provenance. DR1 and QR3 share compatible calibrations; each input retains its release provenance. PNG retains labels and display limits.</p><details><summary>{selected === 7 ? 'All detectors' : `D${selected}`} input provenance ({currentInputs.length})</summary><div className="comparison-inputs">{currentInputs.length ? currentInputs.map((input, i) => <article key={i}><a href={input.url} target="_blank" rel="noreferrer">{input.obs_id}</a><span>{input.status.replaceAll('_', ' ')}</span>{input.reason && <p>{input.reason}</p>}{input.spectrum_reason && <p>Aperture spectrum unavailable: {input.spectrum_reason}</p>}{input.pipeline_version && <small>{input.data_release?.toUpperCase()} · Pipeline {input.pipeline_version} · PSF header: {input.psf_header_status.replaceAll('_', ' ')}</small>}</article>) : <p>No observations for D{selected} in this epoch.</p>}</div></details></fieldset>}
         <details data-settings-section="data" className="comparison-science"><summary>Scientific interpretation</summary><p>Each tile averages the detector’s sampled LVF wavelengths. Different PSFs, depths and wavelength distributions affect source prominence. These images are inspection products; use exposure-level spectra for quantitative source comparisons.</p><p>PSFs are native and unmatched. A color fringe or bright core can reflect PSF mismatch. Detector coadds are not six fixed photometric filters, and color is not an object classification. Formal uncertainty is not a complete measurement error budget.</p><a href="https://caltech-ipac.github.io/spherex-archive-documentation/spherex-data-products/" target="_blank" rel="noreferrer">IRSA data-product documentation ↗</a></details>
       </WorkspaceSettings>
     </div>

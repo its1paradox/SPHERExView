@@ -111,7 +111,7 @@ for (const scenario of ['match', 'RW Aur', 'RW Aur server', 'different recipe', 
       assert.equal(readoutStyle.pointerEvents, 'none', 'Readout must leave the hovered point under the pointer');
       svg.querySelector('circle').dispatchEvent(new w.MouseEvent('pointerout', {bubbles:true, relatedTarget: svg}));
       await settle(() => !w.document.querySelector('.spectral-point'));
-      assert.ok(![...w.document.querySelectorAll('button')].find(b => b.textContent === 'Save spectrum CSV').disabled);
+      assert.ok(![...w.document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Save spectrum CSV').disabled);
       await settle(() => w.location.hash.includes('specsky=0') && w.location.hash.includes('speccomplete=0'));
       if (scenario === 'RW Aur server') assert.equal(requests.length,2,'Only the overview and selected cell should transfer');
     } else if (scenario === 'match') {
@@ -201,7 +201,7 @@ test('real React entry builds seven tiles with a local spectrum, links pins and 
     assert.equal(w.document.querySelector('[aria-label="Spectrum background"]').value, 'annulus');
     apertureSelect.value='usable'; apertureSelect.dispatchEvent(new w.Event('change',{bubbles:true}));
     await settle(()=>w.location.hash.includes('speccomplete=0'));
-    [...w.document.querySelectorAll('button')].find(b=>b.textContent==='Use field center').click();
+    [...w.document.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Use field center').click();
     await settle(()=>w.location.hash.includes('pinra=10'));
     assert.ok(w.document.querySelector('.spectrum-heading').textContent.includes('from field center'));
     const advanced = new URL(w.document.querySelector('.advanced-photometry a').href);

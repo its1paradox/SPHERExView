@@ -1,5 +1,7 @@
 """Bounded source and product storage with a persistent owner-scoped recipe index."""
 from contextvars import ContextVar, copy_context
+from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -16,17 +18,19 @@ import uuid
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from . import library
-from . import hosting
+from . import hosting, pipeline
 
 router = APIRouter(prefix="/api/research", tags=["temporary result transfer"])
 current = ContextVar("research", default=None)
 view = ContextVar("library_view", default=None)
 refresh = ContextVar("library_refresh", default=False)
+launch = ContextVar("workspace_launch", default=None)
 _pins = ContextVar("source_pins", default=None)
 lock = threading.RLock()
 active = {}
 _pinned = {}
 _download_locks = {}
+_response_builds = {}
 # Single-process accounting. Every writer reserves before writing under lock.
 # Failed writes can only underestimate the remaining space until the next scan.
 _source_budget_key = None
@@ -58,8 +62,12 @@ def _trim_sources(required=0):
     global _source_budget_key, _source_remaining
     entries = files(root() / 'sources')
     total = sum(s.st_size for _, s in entries)
+    limit = budget('source')
+    # Amortize directory scans across several downloads when the cache is full.
+    # Active readers remain pinned even if that leaves less spare capacity.
+    spare = min(limit // 100, 16 * 1024**2) if total + required > limit else 0
     for path, stat in sorted(entries, key=lambda item: item[1].st_mtime):
-        if total + required <= budget('source'):
+        if total + required + spare <= limit:
             break
         # In-progress downloads and all active readers are protected.
         if _pinned.get(str(path)) or '.tmp.' in path.name:
@@ -243,17 +251,25 @@ def cached(function):
         path = workspace()
         hold(path)
         lease = None
+        pending = None
         try:
             retained = view.get()
             if retained:
                 key = library.recipe_key(function.__name__, [args, kwargs])
-                previous = library.lookup(path, 'timeline', key)
-                if previous and not refresh.get():
-                    saved = path/'responses'/(previous['product']+'.json')
-                    if saved.is_file():
-                        return retained_response(saved, previous['checked'])
+                request_key = (path, key, refresh.get())
+                with lock:
+                    previous = library.lookup(path, 'timeline', key)
+                    if previous and not refresh.get():
+                        saved = path/'responses'/(previous['product']+'.json')
+                        if saved.is_file():
+                            return retained_response(saved, previous['checked'])
+                    existing = _response_builds.get(request_key)
+                    if existing is None:
+                        pending = _response_builds[request_key] = Future()
+                if existing is not None:
+                    return retained_response(*existing.result())
             lease = hosting.acquire() if retained else None
-            with source_scope():
+            with source_scope(), pipeline.running(current.get(), launch.get()) as run:
                 result = function(*args, **kwargs)
             if retained:
                 product = uuid.uuid4().hex
@@ -266,12 +282,22 @@ def cached(function):
                 except BaseException:
                     saved.unlink(missing_ok=True)
                     raise
-                return retained_response(saved, checked)
+                pending.set_result((saved, checked))
+                response = retained_response(saved, checked)
+                response.headers["X-Processing-Metrics"] = json.dumps(run.timings(), separators=(",", ":"))
+                return response
             if path.exists():
                 os.utime(path, None)
                 maintain_outputs(path)
             return result
+        except BaseException as exc:
+            if pending is not None and not pending.done():
+                pending.set_exception(exc)
+            raise
         finally:
+            if pending is not None:
+                with lock:
+                    del _response_builds[request_key]
             if lease:
                 lease.release()
             release(path)
@@ -309,6 +335,24 @@ def map_context(pool, function, items):
         context, item = pair
         return context.run(function, item)
     return pool.map(run, [(copy_context(), item) for item in items])
+
+
+def ordered_window(pool, function, items, workers):
+    """Keep downloads moving across slow inputs, bounding completed arrays in memory."""
+    pending = deque()
+    for item in items:
+        pending.append(pool.submit(copy_context().run, function, item))
+        if len(pending) >= workers * 2:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
+
+
+@router.get('/frames/{request}')
+def current_frames(request: str, offset: int = 0):
+    if not current.get() or not re.fullmatch(r"[a-f0-9]{32}", request) or offset < 0:
+        raise HTTPException(404)
+    return {"frames": pipeline.read_frames(current.get(), request.encode(), offset)}
 
 
 @router.get('/history')
@@ -357,6 +401,10 @@ class ResearchMiddleware:
         token = current.set(path if target else None)
         view_token = view.set(field_view)
         refresh_token = refresh.set(headers.get(b'x-research-refresh') == b'1')
+        session = headers.get(b'x-workspace-launch', b'')
+        launch_token = launch.set(session if field_view and re.fullmatch(b'[0-9a-f]{32}', session) else None)
+        request = headers.get(b'x-frame-request', b'')
+        preview_token = pipeline.progress_id.set(request if field_view and re.fullmatch(b'[0-9a-f]{32}', request) else None)
         async def private_send(message):
             if message['type'] == 'http.response.start':
                 message['headers'] = [(k,v) for k,v in message.get('headers',[]) if k.lower() != b'cache-control'] + [(b'cache-control',b'private, no-store')]
@@ -367,6 +415,8 @@ class ResearchMiddleware:
             current.reset(token)
             view.reset(view_token)
             refresh.reset(refresh_token)
+            launch.reset(launch_token)
+            pipeline.progress_id.reset(preview_token)
             release(path)
 
 

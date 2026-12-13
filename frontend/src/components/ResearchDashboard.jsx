@@ -12,7 +12,7 @@ function ToolLink({target, tool, label}) {
   const state = toolProgress(target.tools?.[tool]);
   const active = ['queued','running','saving'].includes(state.phase);
   return <div className={`research-tool-state ${state.phase}`}>
-    <a className="research-tool" href={targetLink(target, tool)} target="_blank" rel="noopener noreferrer" aria-label={`${label} — opens in a new tab`}>{label} <span aria-hidden="true">↗</span></a>
+    <span className="research-product-name">{label}</span>
     <div className="research-tool-progress" role="status" aria-live="polite">
       <strong>{state.label}</strong>
       {active && <progress aria-label={`${label} progress`} max={state.total || 1} value={state.total > 0 ? Math.min(state.done || 0,state.total) : undefined} />}
@@ -20,7 +20,7 @@ function ToolLink({target, tool, label}) {
       {active && state.total > 0 && <small>{state.done || 0} / {state.total} · {Math.floor(100 * (state.done || 0) / state.total)}% of this stage</small>}
     </div>
     {target.tools?.[tool]?.recipes?.length > 1 && <details><summary>Saved recipes ({target.tools[tool].recipes.length})</summary>
-      {target.tools[tool].recipes.map(recipe => <p key={recipe.hash}><a href={targetLink({...target,tools:{[tool]:recipe}},tool)} target="_blank" rel="noopener noreferrer">{when(recipe.checked_at)} · {recipe.status === 'expired' ? 'Rebuild' : 'Open'}</a></p>)}
+      {target.tools[tool].recipes.map(recipe => <p key={recipe.hash}><a href={targetLink({...target,tools:{...target.tools,[tool]:recipe}},tool)} target="_blank" rel="noopener noreferrer">{when(recipe.checked_at)} · {recipe.status === 'expired' ? 'Rebuild' : 'Open'}</a></p>)}
     </details>}
   </div>;
 }
@@ -75,8 +75,8 @@ export default function ResearchDashboard() {
     try {
       tab = reserveTab();
       const target = await researchRequest('', {method:'POST', body:JSON.stringify({...parsed, size:width, survey:'wide', release})});
-      tab.location.replace(targetLink(target, event.nativeEvent.submitter?.value || 'timeline'));
-      setNotice('Tool opened in a new tab. Keep it open while processing; progress appears below.');
+      tab.location.replace(targetLink(target));
+      setNotice('Workspace opened. Progress appears below.');
       await load();
     } catch (e) { tab?.close(); setError(e.message); }
     finally { setWorking(false); }
@@ -91,12 +91,12 @@ export default function ResearchDashboard() {
       if (action === 'refresh') {
         tab = reserveTab();
         await researchRequest(`/${id}/refresh?tool=${tool}`, {method:'POST'});
-        tab.location.replace(`${targetLink(dialog.target, tool)}&refresh=${tool}`);
+        tab.location.replace(`${targetLink(dialog.target)}&refresh=${tool}`);
         setDialog(null); setNotice('Refresh opened in a new tab. Keep it open until results are saved.'); await load();
         return;
       }
       const result = await researchRequest(`/${id}${action === 'clear' ? '/cache' : ''}`, {method:'DELETE'});
-      setNotice(`${formatBytes(result.freed_bytes)} freed. ${action === 'clear' ? 'Target kept; open either tool to rebuild its data.' : 'Target removed from your history.'}`);
+      setNotice(`${formatBytes(result.freed_bytes)} freed. ${action === 'clear' ? 'Target kept; open the workspace to rebuild.' : 'Target removed from your history.'}`);
       setDialog(null); await load();
     } catch (e) { tab?.close(); setError(e.message); }
     finally { setWorking(false); }
@@ -111,7 +111,7 @@ export default function ResearchDashboard() {
         <label className="research-coordinates">RA, Dec<input aria-label="New target coordinates" placeholder="133.7599588 −7.2449993" value={coords} onChange={e => setCoords(e.target.value.replaceAll('−','-'))} required /></label>
         <label>Field width (arcsec)<input aria-label="New field width" type="number" min="24" max={MAX_FIELD_ARCSEC} step="any" value={size} onChange={e => setSize(e.target.value)} required /></label>
         <label>Data release<select value={release} onChange={e => setRelease(e.target.value)}><option value="all">DR1 + QR3</option><option value="dr1">DR1</option><option value="qr3">QR3</option></select></label>
-        <div className="research-launch">{tools.map(([key, label]) => <button key={key} className={key === 'timeline' ? 'primary' : ''} type="submit" value={key} disabled={working}>Open {label} <span aria-hidden="true">↗</span></button>)}</div>
+        <div className="research-launch"><button className="primary" type="submit" disabled={working}>Open workspace <span aria-hidden="true">↗</span></button></div>
       </form></section>
       {(error || loadError) && !dialog && <p className="research-error" role="alert">{error || loadError}</p>}
       {notice && <p className="research-notice" role="status">{notice}</p>}
@@ -126,7 +126,7 @@ export default function ResearchDashboard() {
             <div className="research-target"><div className="research-row-kicker">ICRS <span>{target.release === 'all' ? 'DR1 + QR3' : target.release.toUpperCase()}</span></div><h3><span>{target.ra}°</span> <span>{target.dec > 0 ? '+' : ''}{target.dec}°</span></h3><p>{target.size}″ field · {target.survey} survey</p><small>Visited {when(target.visited_at)}</small></div>
             <div className="research-retention"><strong>{formatBytes(target.bytes)}</strong><span>Stored on this device</span><details><summary>Storage breakdown</summary><dl>{[['responses','Timeline products'],['assets','Frame pixels'],['comparisons','Detector products'],['exports','FITS & manifests']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{formatBytes(target.storage[key])}</dd></div>)}</dl></details></div>
             <div className="research-freshness"><span className={`research-badge ${target.busy ? 'processing' : due || partial ? 'due' : ''}`}>{target.busy ? 'Processing' : target.tools?.detectors?.pending ? 'Reopen to finish saving' : hosted ? 'Server results' : !target.bytes ? 'No cached files' : partial ? 'Partial data retained' : due ? 'Review for updates' : 'Data retained'}</span><small>Last archive check<br/>{when(checked)}</small><button disabled={target.busy || working} onClick={e => open(e, target, 'refresh')}>Refresh data</button></div>
-            <div className="research-row-actions"><div>{tools.map(([key, label]) => <ToolLink key={key} target={target} tool={key} label={label} />)}</div><button className="research-manage" disabled={target.busy || working} onClick={e => open(e, target, 'storage')}>Manage storage</button></div>
+            <div className="research-row-actions"><a className="research-tool" target="_blank" rel="noopener noreferrer" href={targetLink(target)}>Open workspace <span aria-hidden="true">↗</span></a><div>{tools.map(([key, label]) => <ToolLink key={key} target={target} tool={key} label={label} />)}</div><button className="research-manage" disabled={target.busy || working} onClick={e => open(e, target, 'storage')}>Manage storage</button></div>
           </article>;
         })}</div>}
       </section>
@@ -134,7 +134,7 @@ export default function ResearchDashboard() {
     </main>
     <dialog ref={modal} className="research-modal" aria-labelledby="research-dialog-title" onCancel={e => { if (working) e.preventDefault(); else setDialog(null); }}>
       {dialog && <><div className="research-modal-heading"><h2 id="research-dialog-title">{dialog.mode === 'refresh' ? 'Refresh from the archive' : 'Manage retained data'}</h2><button aria-label="Close dialog" disabled={working} onClick={() => setDialog(null)}>×</button></div><p className="research-dialog-target">{dialog.target.ra}°, {dialog.target.dec}° · {dialog.target.size}″</p>
-        {dialog.mode === 'refresh' ? <><p>Choose a tool to re-query the archive and rebuild its saved recipe. All eligible observations are processed. A refresh checks the archive again with the selected recipe.</p><div className="research-refresh-tools">{tools.map(([key,label]) => <div key={key}><strong>{label}</strong><small>Checked {when(dialog.target.tools?.[key]?.checked_at)}</small><button disabled={working} onClick={() => act('refresh',key)}>Refresh {label}</button></div>)}</div><p className="research-muted">Processing may take several minutes. Scientific filters and quality masks still apply.</p></> : <><p><strong>{formatBytes(dialog.target.bytes)}</strong> stored for this field. Choose what to remove. Downloaded exports on your computer are unaffected.</p><div className="research-delete-option"><h3>Clear cached files</h3><p>Keep this target and its saved recipes. Clear server products and offline copies for this target. Its local entry remains available for rebuilding.</p><button disabled={working || (!dialog.target.bytes && !Object.values(dialog.target.tools).some(t=>t.remote))} onClick={() => act('clear')}>Clear cached products</button></div><div className="research-delete-option"><h3>Remove target and data</h3><p>Delete the history entry and all its retained files. This cannot be undone.</p><button className="danger" disabled={working} onClick={() => act('remove')}>Remove target and data</button></div></>}
+        {dialog.mode === 'refresh' ? <><p>Check both archives and rebuild the saved timeline and detector recipes.</p><div className="research-refresh-tools"><button disabled={working} onClick={() => act('refresh','all')}>Refresh workspace</button></div><p className="research-muted">Processing may take several minutes. Scientific filters and quality masks still apply.</p></> : <><p><strong>{formatBytes(dialog.target.bytes)}</strong> stored for this field. Choose what to remove. Downloaded exports on your computer are unaffected.</p><div className="research-delete-option"><h3>Clear cached files</h3><p>Keep this target and its saved recipes. Clear server products and offline copies for this target. Its local entry remains available for rebuilding.</p><button disabled={working || (!dialog.target.bytes && !Object.values(dialog.target.tools).some(t=>t.remote))} onClick={() => act('clear')}>Clear cached products</button></div><div className="research-delete-option"><h3>Remove target and data</h3><p>Delete the history entry and all its retained files. This cannot be undone.</p><button className="danger" disabled={working} onClick={() => act('remove')}>Remove target and data</button></div></>}
         {working && <p role="status">Working…</p>}{error && <p role="alert" className="research-error">{error}</p>}
       </>}
     </dialog>

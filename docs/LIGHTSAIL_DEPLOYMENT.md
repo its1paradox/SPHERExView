@@ -85,13 +85,14 @@ curl --fail http://127.0.0.1:10000/api/health
 Review disk usage and Lightsail CPU burst balance during the pilot. New work
 is refused below 3 GiB free, but active downloads can consume additional disk.
 The Compose configuration reserves up to 8 GiB for generated products and
-2 GiB for shared source FITS. Idle fields expire after 30 days or earlier
+6 GiB for shared source FITS. Idle fields expire after 30 days or earlier
 under disk pressure. The private recipe index lives at
 `/srv/spherexview/data/cache/managed/library.sqlite3`. Preserve the mounted
 data directory across updates. No paid snapshot backup has been enabled.
 Export FITS and manifests needed for long-term retention. In-flight jobs
-reside in the app process, so verify the processing slot is idle before
-replacing the app container.
+reside in the app process. The instance admits two simultaneous calculations.
+Pause new heavy requests at Caddy and check that `/api/capacity` reports
+`active: 0` on loopback before replacing the app container.
 
 For updates, fetch and check out a reviewed commit, build first, then use
 `sudo docker compose up -d --wait`. Check /api/health and a small science job.

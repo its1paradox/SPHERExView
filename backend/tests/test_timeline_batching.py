@@ -80,16 +80,25 @@ def test_raw_stack_processes_every_candidate_and_returns_lazy_pixels(monkeypatch
     monkeypatch.setattr(main, 'STATIC_DIR', str(tmp_path))
     (tmp_path / 'cutouts').mkdir()
     monkeypatch.setenv('SPHEREX_FETCH_WORKERS', '2')
-    submitted = []
+    outstanding = []
     real_pool = main.ThreadPoolExecutor
     class Pool(real_pool):
-        def map(self, fn, rows):
-            submitted.append(len(rows))
-            return super().map(fn, rows)
+        pending = 0
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            self.pending += 1
+            outstanding.append(self.pending)
+            consume = future.result
+            def result():
+                self.pending -= 1
+                return consume()
+            future.result = result
+            return future
     monkeypatch.setattr(main, 'ThreadPoolExecutor', Pool)
     result = main._build_stack(10, -5, 12, 'wide', None, 1)
     assert result['count'] == result['n_attempted'] == 1007
-    assert max(submitted) == 2
+    assert len(outstanding) == 1007
+    assert max(outstanding) == 4  # Two workers, one additional pair queued.
     assert result['preview_subset'] is False
     assert result['complete'] is True
     assert all('data_b64' not in frame and 'data_url' in frame for frame in result['cutouts'])

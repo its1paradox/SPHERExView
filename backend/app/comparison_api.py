@@ -12,14 +12,14 @@ from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from astropy.io import fits
 
 from . import detector_comparison as dc
 from . import spherex_client as sx
 from . import releases
 from . import hosting
-from . import research
+from . import research, pipeline
 from . import library
 
 router = APIRouter(prefix="/api/detector-comparison", tags=["detector comparison"])
@@ -44,7 +44,8 @@ def _run(job_id, recipe, cancel):
             raise dc.Cancelled()
         with _lock:
             _jobs[job_id]["status"] = "running"
-        result = dc.build(recipe, result_dir(job_id), progress, cancel)
+        with pipeline.running(research.current.get(), research.launch.get(), _jobs[job_id]["run"]):
+            result = dc.build(recipe, result_dir(job_id), progress, cancel)
         path = result_dir(job_id)
         # Publish only after all six slots in every epoch have been resolved.
         filename = 'overview.json' if research.view.get() else 'result.json'
@@ -65,6 +66,12 @@ def _run(job_id, recipe, cancel):
             (result_dir(job_id) / name).unlink(missing_ok=True)
         with _lock:
             _jobs[job_id].update(status="error", message=str(exc))
+    finally:
+        with _lock:
+            job = _jobs.get(job_id)
+            if job and "run" in job:
+                job["metrics"] = job.pop("run").timings()
+        (result_dir(job_id) / 'first-epoch.json').unlink(missing_ok=True)
 
 
 def _run_guarded(job_id, recipe, cancel, lease):
@@ -85,34 +92,45 @@ def start_comparison(recipe: dc.Recipe):
         raise HTTPException(410, str(exc)) from exc
     hosting.validate_comparison(recipe)
     workspace = research.current.get()
-    if research.view.get() and not research.refresh.get():
-        existing = library.lookup(workspace, 'detectors', library.recipe_key('comparison', recipe.model_dump(mode='json')))
-        if existing and (result_dir(existing['product'])/'overview.json').is_file():
-            return {'job_id': existing['product'], 'status': 'complete'}
-    lease = hosting.acquire()
+    key = library.recipe_key('comparison', recipe.model_dump(mode='json')) if research.view.get() else None
+    owner = str(workspace) if workspace else None
+    lease = None
     job_id = None
     try:
         with _lock:
+            if key:
+                for existing_id, job in _jobs.items():
+                    if (job.get("workspace") == owner and job.get("recipe_key") == key
+                            and job["status"] in ("queued", "running") and not job["cancel"].is_set()
+                            and job.get("refresh") == research.refresh.get()):
+                        return {"job_id": existing_id, "status": job["status"]}
+                if not research.refresh.get():
+                    existing = library.lookup(workspace, 'detectors', key)
+                    if existing and (result_dir(existing['product'])/'overview.json').is_file():
+                        return {'job_id': existing['product'], 'status': 'complete'}
+            lease = hosting.acquire()
             if sum(j["status"] in ("queued", "running") for j in _jobs.values()) >= _max_jobs:
                 raise HTTPException(429, "The comparison server is busy; cancel a job or wait for completion")
             # Disk exports survive registry eviction and server restarts.
             terminal = [key for key, value in _jobs.items() if value["status"] not in ("queued", "running")]
-            for key in terminal[:-8]:
-                _jobs.pop(key)
+            for finished_id in terminal[:-8]:
+                _jobs.pop(finished_id)
             job_id, cancel = uuid.uuid4().hex, threading.Event()
-            _jobs[job_id] = {"status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": str(workspace) if workspace else None}
-        research.hold(research.workspace())
-        try:
-            _pool.submit(copy_context().run, _run_guarded, job_id, recipe, cancel, lease)
-        except BaseException:
-            research.release(research.workspace())
-            raise
+            _jobs[job_id] = {"run": pipeline.Run(), "status": "queued", "message": "Queued", "done": 0, "total": 0, "cancel": cancel, "created": time.time(), "workspace": owner, "recipe_key": key, "refresh": research.refresh.get()}
+            research.hold(research.workspace())
+            try:
+                _pool.submit(copy_context().run, _run_guarded, job_id, recipe, cancel, lease)
+            except BaseException:
+                del _jobs[job_id]
+                research.release(research.workspace())
+                raise
         return {"job_id": job_id, "status": "queued"}
     except BaseException:
         if job_id is not None:
             with _lock:
                 _jobs.pop(job_id, None)
-        lease.release()
+        if lease:
+            lease.release()
         raise
 
 
@@ -122,7 +140,15 @@ def comparison_status(job_id: str):
     with _lock:
         job = _jobs.get(job_id)
         if job and job.get("workspace") == (str(research.current.get()) if research.current.get() else None):
-            return {"job_id": job_id, **{key: value for key, value in job.items() if key not in ("cancel", "workspace")}}
+            state = {key: value for key, value in job.items() if key not in ("cancel", "workspace", "recipe_key", "refresh", "run")}
+            run = job.get("run")
+            if run:
+                state["metrics"] = run.timings()
+                if run.visit and job["done"] and not job["cancel"].is_set():
+                    state["live_visit"] = True
+            if job["status"] == "running" and (path / "first-epoch.json").is_file():
+                state["first_epoch_ready"] = True
+            return {"job_id": job_id, **state}
     if (path / "result.json").is_file() or (path / 'overview.json').is_file():
         return {"job_id": job_id, "status": "complete", "message": "Comparison ready"}
     raise HTTPException(404, "Comparison not found")
@@ -146,6 +172,41 @@ def _completed(job_id):
     if not (path / "result.json").is_file() and not (path / 'overview.json').is_file():
         raise HTTPException(410, "Temporary comparison expired or is not complete. Refresh the target to rebuild it.")
     return path
+
+
+def _first_epoch_path(job_id):
+    path = result_dir(job_id) / "first-epoch.json"
+    with _lock:
+        job = _jobs.get(job_id)
+        if (job and job["status"] == "running" and research.current.get()
+                and job["workspace"] == str(research.current.get()) and not job["cancel"].is_set()):
+            if path.is_file():
+                return path
+    return None
+
+
+@router.get("/{job_id}/progress")
+def comparison_progress(job_id: str, index: int | None = None, received_tiles: int = 0):
+    with _lock:
+        job = _jobs.get(job_id)
+        if not (job and research.current.get() and job["workspace"] == str(research.current.get())):
+            raise HTTPException(404, "Comparison not found")
+        run = job.get("run")
+        visit = run.visit if run and not job["cancel"].is_set() and job["status"] == "running" else None
+    if not visit:
+        return Response(status_code=204)
+    return visit.snapshot(index, received_tiles)
+
+
+@router.get("/{job_id}/first-epoch")
+def first_epoch(job_id: str):
+    path = _first_epoch_path(job_id)
+    if path:
+        try:
+            return Response(path.read_bytes(), media_type="application/json")
+        except FileNotFoundError:
+            pass  # The complete result superseded this handoff.
+    raise HTTPException(404, "First epoch not available separately")
 
 
 @router.get("/{job_id}/result")
@@ -182,7 +243,8 @@ def _full_result(path):
 
 @router.get('/{job_id}/spectra/{epoch}/cell/{index}')
 def spectrum_cell(job_id: str, epoch: int, index: int):
-    path = _completed(job_id) / f'spectrum-{epoch}.fits'
+    folder = result_dir(job_id) if epoch == 0 and _first_epoch_path(job_id) else _completed(job_id)
+    path = folder / f'spectrum-{epoch}.fits'
     if epoch < 0 or index < 0 or not path.is_file():
         raise HTTPException(404, 'Spectrum cell unavailable')
     with fits.open(path, memmap=True) as hdus:

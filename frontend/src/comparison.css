@@ -518,3 +518,12 @@ body { margin: 0; }
   .expanded-stage .spectrum-method-summary, .expanded-stage .spectrum-method { flex: 0 0 auto; }
   .expanded-stage .workspace-eyebrow { display: none; }
 }
+.live-spectrum .spectrum-heading { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
+.live-spectrum .spectrum-heading > .spectrum-title { width:auto; flex:1 1 235px; }
+.live-spectrum .spectrum-heading .spectrum-actions { width:auto; display:flex; flex-wrap:wrap; gap:3px; align-items:center; }
+.live-spectrum .spectrum-heading .spectrum-actions button { min-height:28px; padding:3px 7px; font-size:11px; }
+.live-spectrum .spectrum-options.spectrum-filters { display:flex; flex-wrap:wrap; align-items:flex-end; gap:4px 12px; margin:6px 0 0; }
+.live-spectrum .spectrum-filters label { display:flex; flex-direction:column; gap:2px; margin:0; color:#b3c5d4; font-size:11px; }
+.live-spectrum .spectrum-filters select { width:auto; min-width:0; height:28px; padding:2px 6px; font:inherit; }
+.live-spectrum .spectrum-filters label.compare-check { flex-direction:row; align-items:center; min-height:28px; }
+.live-spectrum .spectrum-availability { margin-top:5px; padding:4px 7px; }

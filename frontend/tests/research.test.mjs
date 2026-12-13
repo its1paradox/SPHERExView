@@ -95,13 +95,13 @@ test('dashboard uses local history and labels device storage and deletion clearl
  const {w,lib}=app;await lib.beginResearch(spec);await lib.localResearchFetch(url,undefined,network);
  w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};w.fetch=()=>{throw new Error('Dashboard must never send history to server');};
  vm.runInContext((await compiled).outputFiles[0].text,app.dom.getInternalVMContext());await wait(()=>w.document.querySelector('.research-row'));
- assert.match(w.document.body.textContent,/Stored on this device/);assert.equal(w.document.querySelectorAll('.research-row .research-tool').length,2);
+ assert.match(w.document.body.textContent,/Stored on this device/);assert.equal(w.document.querySelectorAll('.research-row .research-tool').length,1);
  for(const link of w.document.querySelectorAll('.research-tool')) {assert.equal(link.target,'_blank');assert.match(link.rel,/noopener/);}
  const width=w.document.querySelector('[aria-label="New field width"]');
  width.value='500';assert.equal(width.checkValidity(),true,'500 arcsec must be accepted');
  width.value='501';assert.equal(width.validity.rangeOverflow,true,'larger fields retain an explicit boundary');
  const button=text=>[...w.document.querySelectorAll('button')].find(b=>b.textContent===text);
- button('Refresh data').click();await wait(()=>w.document.querySelector('dialog[open]'));assert.equal(w.document.querySelectorAll('.research-refresh-tools button').length,2);
+ button('Refresh data').click();await wait(()=>w.document.querySelector('dialog[open]'));assert.equal(w.document.querySelectorAll('.research-refresh-tools button').length,1);
  w.document.querySelector('[aria-label="Close dialog"]').click();await wait(()=>!w.document.querySelector('dialog[open]'));button('Manage storage').click();await wait(()=>w.document.querySelector('dialog[open]'));
  button('Clear cached products').click();await wait(()=>w.document.querySelector('.research-retention > strong')?.textContent==='0 B'&&!w.document.querySelector('dialog[open]'));
  assert.ok(w.document.querySelector('.research-row'));button('Manage storage').click();await wait(()=>w.document.querySelector('dialog[open]'));button('Remove target and data').click();await wait(()=>w.document.querySelector('.research-empty'));
@@ -164,12 +164,12 @@ test('refresh reserves a new tab synchronously and popup blocking does not alter
  vm.runInContext((await compiled).outputFiles[0].text,app.dom.getInternalVMContext());await wait(()=>w.document.querySelector('.research-row'));
  const button=text=>[...w.document.querySelectorAll('button')].find(b=>b.textContent===text);
  button('Refresh data').click();await wait(()=>w.document.querySelector('dialog[open]'));
- w.open=()=>null;button('Refresh WISE–SPHEREx').click();await wait(()=>w.document.querySelector('dialog [role="alert"]'));
+ w.open=()=>null;button('Refresh workspace').click();await wait(()=>w.document.querySelector('dialog [role="alert"]'));
  assert.equal((await lib.researchRequest()).targets[0].tools.timeline.refresh_at,undefined);
  let opened=false,navigated;const tab={opener:{},location:{replace:value=>{navigated=value;}},close(){}};
  w.open=(url,target)=>{assert.equal(url,'about:blank');assert.equal(target,'_blank');opened=true;return tab;};
- button('Refresh WISE–SPHEREx').click();assert.equal(opened,true,'tab must open within the click, before storage awaits');
- await wait(()=>navigated);assert.match(navigated,/refresh=timeline/);assert.equal(tab.opener,null);
+ button('Refresh workspace').click();assert.equal(opened,true,'tab must open within the click, before storage awaits');
+ await wait(()=>navigated);assert.match(navigated,/workspace\.html#.*refresh=all/);assert.equal(tab.opener,null);
  assert.equal(w.location.pathname,'/');assert.equal((await lib.researchRequest()).targets[0].id,target.id);
  }finally{app.close();}
 });

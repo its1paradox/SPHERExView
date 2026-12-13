@@ -186,6 +186,67 @@ def test_cancelled_build_stops_before_download(tmp_path):
         dc.build(dc.Recipe(ra=1, dec=2), tmp_path, lambda *a: None, cancel, query=lambda *a, **k: [image()], downloader=download)
 
 
+def test_first_epoch_is_complete_and_private_while_next_epoch_builds(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv('SPHEREX_CACHE_DIR', str(tmp_path))
+    monkeypatch.setenv('SPHEREX_PUBLIC_LIMITS', '1')
+    monkeypatch.setenv('SPHEREX_MIN_FREE_GB', '0')
+    monkeypatch.setenv('SPHEREX_COMPARISON_FETCH_WORKERS', '2')
+    started, resume = threading.Event(), threading.Event()
+    overlap = threading.Barrier(2)
+    rows = [image(d, mjd=m, obs=f'visit{m}-{d}') for m in (61000, 61200) for d in (1, 2)]
+    def download(url):
+        # A separate serial queue for each detector would time out here.
+        overlap.wait(timeout=5)
+        return 'fixture'
+    def loader(path, im, recipe, wcs, n):
+        if im.mjd_mid > 61100:
+            started.set()
+            assert resume.wait(10)
+        sample = samples(mjd=im.mjd_mid)
+        sample.spectrum = {key: np.full((n,n), dc.detector_of(im), dtype='<f4')
+                           for key in dc.spectrum.UNITS}
+        return sample
+    build = dc.build
+    def fixture(*args):
+        return build(*args, query=lambda *a, **k: rows, downloader=download, loader=loader)
+    monkeypatch.setattr(dc, 'build', fixture)
+    client = TestClient(app)
+    headers = {'X-Research-Key': 'a'*64, 'X-Research-Target': 'b'*32,
+               'X-Research-View': json.dumps(dict(ra=1, dec=2, size=24.8, survey='wide', release='all'))}
+    endpoint = '/api/detector-comparison'
+    job = client.post(endpoint, json=dict(ra=1, dec=2, size_arcsec=24.8), headers=headers).json()['job_id']
+    url = f'{endpoint}/{job}'
+    def get(suffix='', h=headers):
+        return client.get(url+suffix, headers=h)
+    try:
+        assert started.wait(8), get().json()
+        assert get().json()['first_epoch_ready']
+        early = get('/first-epoch').json()
+        assert early['epoch_count'] == 2 and len(early['epochs']) == 1
+        assert len(early['epochs'][0]['tiles']) == 6
+        assert [row['detector'] for row in early['inputs']] == [1, 2]
+        cell = get('/spectra/0/cell/0').json()
+        assert cell['count'] == 2
+        assert get('/result').status_code == get('/spectra/1/cell/0').status_code == 410
+        other = {**headers, 'X-Research-Key': 'c'*64}
+        assert get('/first-epoch', other).status_code == 404
+        assert get('/spectra/0/cell/0', other).status_code == 410
+    finally:
+        resume.set()
+    for _ in range(400):
+        state = get().json()
+        if state['status'] in ('complete', 'error'):
+            break
+        time.sleep(.01)
+    assert state['status'] == 'complete', state
+    final = get('/result').json()
+    assert len(final['epochs']) == 2 and final['epochs'][0] == early['epochs'][0]
+    assert all(row['status'] == 'accepted' for row in final['inputs'])
+    assert get('/spectra/0/cell/0').json() == cell
+    assert get('/first-epoch').status_code == 404
+
+
 def test_retained_comparison_reuses_job_and_every_cell_matches_legacy_maps(tmp_path, monkeypatch):
     from backend.app import comparison_api, hosting, research
     import time
